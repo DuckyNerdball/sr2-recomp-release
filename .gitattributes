@@ -1,0 +1,3 @@
+*.patch text eol=lf
+*.ps1 text
+*.toml text eol=lf

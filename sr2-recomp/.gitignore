@@ -1,0 +1,5 @@
+generated/*
+!generated/rexglue.cmake
+out/
+build/
+*.log

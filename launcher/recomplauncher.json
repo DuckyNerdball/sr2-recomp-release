@@ -1,0 +1,54 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "Saints Row 2",
+  "repo": "DuckyNerdball/sr2-recomp-release",
+  "inputs": [
+    {
+      "id": "disc",
+      "label": "Saints Row 2 disc image",
+      "role": "disc",
+      "formats": [{ "type": "file", "extensions": ["iso"] }],
+      "check": { "ids": ["545107FC"] }
+    }
+  ],
+  "prepare": {
+    "program": ["Prepare.cmd"],
+    "args": ["-Launcher", "-InstallDir", "{install}", "-Iso:{input:disc}", "-Branch", "main"],
+    "label": "Building the game from your disc (about an hour the first time)",
+    "options": [
+      {
+        "id": "build_tools",
+        "label": "Build tools: Visual Studio Build Tools, LLVM and Git",
+        "note": "Needed to build the game on your PC. Installed only if missing (about 10 GB); Windows asks for administrator approval once.",
+        "os": ["windows"],
+        "required": true,
+        "args": ["-AcceptVsLicense"],
+        "license": { "name": "Microsoft Visual Studio license terms", "url": "https://visualstudio.microsoft.com/license-terms/" }
+      }
+    ],
+    "done": ["{install}/sr2_ready.txt"],
+    "keeps_copy": true
+  },
+  "start": {
+    "program": ["Play.cmd"]
+  },
+  "folders": {
+    "game": [{ "path": "{install}/src" }],
+    "logs": [{ "path": "{install}/src/logs" }]
+  },
+  "saves": ["{install}/userdata"],
+  "settings": [
+    {
+      "id": "picture",
+      "label": "Picture",
+      "help": "Fast holds about 60 fps in the city. Sharp renders four times the pixels and drops to 50-57 there.",
+      "in": "args",
+      "choices": [
+        { "label": "Fast (720p + FXAA)", "args": ["fast"] },
+        { "label": "Balanced (wide 2x + FXAA)", "args": ["balanced"] },
+        { "label": "Sharp (2x2 + FXAA)", "args": ["sharp"] }
+      ]
+    }
+  ]
+}

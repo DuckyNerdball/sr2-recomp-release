@@ -1,0 +1,23 @@
+# Whitelist: nothing in this folder is tracked unless it is named here. The disc
+# image, extracted game data, generated C++, builds, tools and logs never are.
+/*
+!/.gitignore
+!/.gitattributes
+!/README.md
+!/Setup-SR2Recomp.ps1
+!/Run-SR2.ps1
+!/Loop-SR2.ps1
+!/Push-SR2.ps1
+!/Play.cmd
+!/Play-Balanced.cmd
+!/Play-Sharp.cmd
+!/Test-RTV.ps1
+!/Perf-SR2.ps1
+!/Bench-SR2.ps1
+!/Mem-SR2.ps1
+!/Auto-SR2.ps1
+!/sr2-recomp/
+!/launcher/
+!/Package-SR2Launcher.ps1
+!/Sync-SR2Public.ps1
+!/LICENSE

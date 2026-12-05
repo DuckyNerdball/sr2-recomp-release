@@ -1,0 +1,1015 @@
+diff --git a/include/rex/graphics/d3d12/render_target_cache.h b/include/rex/graphics/d3d12/render_target_cache.h
+index cd7693a..7b42807 100644
+--- a/include/rex/graphics/d3d12/render_target_cache.h
++++ b/include/rex/graphics/d3d12/render_target_cache.h
+@@ -63,6 +63,12 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
+     are_current_command_list_render_targets_valid_ = false;
+   }
+ 
++  // SR2: clears the stencil of the depth render target bound by the last Update() to one
++  // value, over the whole target, if that target is the 1x depth buffer at the given EDRAM
++  // base and pitch. Does not call Update(), so EDRAM ownership is left alone. Host render
++  // target path only.
++  bool Sr2ClearBoundStencil(uint32_t base_tiles, uint32_t pitch_tiles_at_32bpp, uint8_t stencil);
++
+   bool msaa_2x_supported() const { return msaa_2x_supported_; }
+ 
+   void WriteEdramRawSRVDescriptor(D3D12_CPU_DESCRIPTOR_HANDLE handle);
+diff --git a/src/graphics/command_processor.cpp b/src/graphics/command_processor.cpp
+index d39c4e0..843dde7 100644
+--- a/src/graphics/command_processor.cpp
++++ b/src/graphics/command_processor.cpp
+@@ -10,6 +10,7 @@
+  */
+ 
+ #include <algorithm>
++#include <chrono>
+ #include <cinttypes>
+ #include <cmath>
+ #include <cstring>
+@@ -80,6 +81,17 @@ REXCVAR_DEFINE_BOOL(async_shader_compilation, true, "GPU",
+                     "pipelines are being prepared.")
+     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+ 
++// SR2 diagnostic (SR2_PROF): time the GPU command thread spends with nothing to do, read
++// and reset by the D3D12 command processor's profiler report.
++uint64_t g_sr2_prof_idle_ns = 0;
++namespace {
++uint64_t Sr2IdleNow() {
++  return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
++                      std::chrono::steady_clock::now().time_since_epoch())
++                      .count());
++}
++}  // namespace
++
+ namespace rex::graphics {
+ 
+ using namespace rex::graphics::xenos;
+@@ -217,6 +229,7 @@ void CommandProcessor::WorkerThreadMain() {
+       // We spin here waiting for new ones, as the overhead of waiting on our
+       // event is too high.
+       PrepareForWait();
++      const uint64_t sr2_idle_t0 = Sr2IdleNow();
+       uint32_t loop_count = 0;
+       do {
+         // If we spin around too much, revert to a "low-power" state.
+@@ -231,6 +244,7 @@ void CommandProcessor::WorkerThreadMain() {
+         write_ptr_index = write_ptr_index_.load();
+       } while (worker_running_ && pending_fns_.empty() &&
+                (write_ptr_index == 0xBAADF00D || read_ptr_index_ == write_ptr_index));
++      g_sr2_prof_idle_ns += Sr2IdleNow() - sr2_idle_t0;
+       ReturnFromWait();
+       if (!worker_running_ || !pending_fns_.empty()) {
+         continue;
+@@ -1043,6 +1057,7 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
+     if (!matched) {
+       // Wait.
+       if (wait >= 0x100) {
++        const uint64_t sr2_idle_t0 = Sr2IdleNow();
+         PrepareForWait();
+         if (!REXCVAR_GET(vsync)) {
+           // User wants it fast and dangerous.
+@@ -1052,6 +1067,7 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
+         }
+         rex::thread::SyncMemory();
+         ReturnFromWait();
++        g_sr2_prof_idle_ns += Sr2IdleNow() - sr2_idle_t0;
+ 
+         if (!worker_running_) {
+           // Short-circuited exit.
+diff --git a/src/graphics/d3d12/command_processor.cpp b/src/graphics/d3d12/command_processor.cpp
+index 19874a5..7c1715b 100644
+--- a/src/graphics/d3d12/command_processor.cpp
++++ b/src/graphics/d3d12/command_processor.cpp
+@@ -10,6 +10,10 @@
+  */
+ 
+ #include <algorithm>
++#include <string>
++#include <cstdlib>
++#include <cstdio>
++#include <chrono>
+ #include <cstdarg>
+ #include <cstring>
+ #include <sstream>
+@@ -47,6 +51,9 @@ REXCVAR_DEFINE_BOOL(d3d12_submit_on_primary_buffer_end, true, "GPU/D3D12",
+                     "Submit command list when PM4 primary buffer ends")
+     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+ 
++extern uint64_t g_sr2_rr_calls, g_sr2_rr_hits;  // src/graphics/shared_memory.cpp
++extern uint64_t g_sr2_prof_idle_ns;  // src/graphics/command_processor.cpp
++
+ namespace rex::graphics::d3d12 {
+ 
+ // Generated with `xb buildshaders`.
+@@ -1891,9 +1898,223 @@ void D3D12CommandProcessor::OnGammaRampPWLValueWritten() {
+   gamma_ramp_pwl_up_to_date_ = false;
+ }
+ 
++
++// SR2: SR2_CUBE_FACES=n (1..5) throttles the game's reflection cube map. Every frame the
++// game renders the surroundings six times into 256x256 faces (resolves from the pitch-320
++// surface to k_5_6_5 textures at pitch 256), about 1,250 of ~3,300 draws in the city
++// (frame trace 2026-12-04). With the switch set, only n of the six faces are redrawn per
++// frame, in rotation; the others keep last frame's image. The faces are recognised by
++// their position in the frame's sequence of resolves from that surface, learned from the
++// previous frame and checked on every resolve; any change in the sequence switches the
++// throttle off for a frame while it is learned again.
++namespace {
++int Sr2CubeFacesConfigured() {
++  static const int n = [] {
++    const char* v = std::getenv("SR2_CUBE_FACES");
++    const int x = v && v[0] ? std::atoi(v) : 0;
++    return x >= 1 && x <= 5 ? x : 0;
++  }();
++  return n;
++}
++// SR2_CUBE_AB=1 switches the throttle off and on with every profiler window (5 s), so one
++// run compares both in the same scene.
++bool sr2_cube_paused = false;
++uint64_t sr2_cube_stat_surface = 0, sr2_cube_stat_skipped = 0, sr2_cube_stat_frames = 0,
++         sr2_cube_stat_valid = 0, sr2_cube_stat_faces = 0;
++int Sr2CubeFacesPerFrame() { return sr2_cube_paused ? 0 : Sr2CubeFacesConfigured(); }
++std::vector<uint8_t> sr2_cube_prev, sr2_cube_cur;  // per resolve from the surface: 1 = face
++bool sr2_cube_valid = false, sr2_cube_mismatch = false;
++uint32_t sr2_cube_frame = 0;
++uint64_t sr2_cube_skipped = 0;
++// True if the block of draws now being issued belongs to a face that is not redrawn in
++// this frame.
++bool Sr2CubeSkipNow() {
++  const size_t k = sr2_cube_cur.size();
++  if (!sr2_cube_valid || k >= sr2_cube_prev.size() || !sr2_cube_prev[k]) return false;
++  uint32_t face = 0;
++  for (size_t i = 0; i < k; ++i) face += sr2_cube_prev[i];
++  const uint32_t n = uint32_t(Sr2CubeFacesPerFrame());
++  const uint32_t first = (sr2_cube_frame * n) % 6;
++  return ((face % 6) + 6 - first) % 6 >= n;
++}
++void Sr2CubeEndFrame() {
++  if (!Sr2CubeFacesPerFrame()) return;
++  const bool same = !sr2_cube_mismatch && sr2_cube_cur == sr2_cube_prev;
++  if (same && !sr2_cube_valid) {
++    uint32_t faces = 0;
++    for (uint8_t f : sr2_cube_cur) faces += f;
++    static uint32_t logged = 0;
++    if (logged++ < 5) {
++      REXGPU_INFO("SR2 cube: sequence learned, {} resolves from the surface, {} faces, {} per frame",
++                  sr2_cube_cur.size(), faces, Sr2CubeFacesPerFrame());
++    }
++  }
++  ++sr2_cube_stat_frames;
++  if (sr2_cube_valid) ++sr2_cube_stat_valid;
++  for (uint8_t f : sr2_cube_cur) sr2_cube_stat_faces += f;
++  sr2_cube_valid = same && !sr2_cube_cur.empty();
++  sr2_cube_prev.swap(sr2_cube_cur);
++  sr2_cube_cur.clear();
++  sr2_cube_mismatch = false;
++  ++sr2_cube_frame;
++  if ((sr2_cube_frame % 600) == 0) {
++    REXGPU_INFO("SR2 cube: {} draws skipped in the last 600 frames ({:.0f} per frame)",
++                sr2_cube_skipped, double(sr2_cube_skipped) / 600.0);
++    sr2_cube_skipped = 0;
++  }
++}
++}  // namespace
++
++// SR2 diagnostic: SR2_PROF=1 times the stages of every draw on the GPU command thread and
++// logs, every 5 s, the average per frame: draws, milliseconds per stage, resolves, swap,
++// and the rest of the frame (command parsing and waiting for the game).
++namespace {
++constexpr int kSr2ProfStages = 10;
++uint64_t sr2_prof_acc[kSr2ProfStages] = {};
++uint64_t sr2_prof_copy = 0, sr2_prof_swap = 0, sr2_prof_draws = 0, sr2_prof_frames = 0;
++uint64_t sr2_prof_last = 0;
++// Counters: index buffer kind per draw (0 none, 1 guest, 2 converted on the CPU, 3 built-in)
++// and vertex stream checks (0 looked at, 1 already in sync, 2 same range, 3 requested).
++uint64_t sr2_prof_idx[4] = {}, sr2_prof_vf[4] = {}, sr2_prof_nops = 0;
++bool Sr2ProfOn() {
++  static const bool on = [] {
++    const char* v = std::getenv("SR2_PROF");
++    return v && v[0] == '1';
++  }();
++  return on;
++}
++uint64_t Sr2ProfNow() {
++  return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
++                      std::chrono::steady_clock::now().time_since_epoch())
++                      .count());
++}
++struct Sr2ProfScope {
++  uint64_t& acc;
++  uint64_t t0;
++  explicit Sr2ProfScope(uint64_t& a) : acc(a), t0(Sr2ProfOn() ? Sr2ProfNow() : 0) {}
++  ~Sr2ProfScope() {
++    if (t0) acc += Sr2ProfNow() - t0;
++  }
++};
++void Sr2ProfReport() {
++  if (!Sr2ProfOn()) return;
++  const uint64_t now = Sr2ProfNow();
++  ++sr2_prof_frames;
++  if (!sr2_prof_last) sr2_prof_last = now;
++  if (now - sr2_prof_last < 5000000000ull) return;
++  const double f = double(sr2_prof_frames), ms = 1e-6 / f;
++  double draw_total = 0;
++  for (uint64_t a : sr2_prof_acc) draw_total += double(a);
++  const double wall = double(now - sr2_prof_last);
++  REXGPU_INFO(
++      "SR2 PROF fps {:.1f} draws/frame {:.0f} | ms/frame: frame {:.2f} draws {:.2f} copy {:.2f} "
++      "swap {:.2f} other {:.2f} | stages: pre {:.2f} prim {:.2f} shader {:.2f} rt {:.2f} "
++      "pipeline {:.2f} textures {:.2f} state {:.2f} bindings {:.2f} vertex {:.2f} draw {:.2f}",
++      f * 1e9 / wall, double(sr2_prof_draws) / f, wall * ms, draw_total * ms,
++      double(sr2_prof_copy) * ms, double(sr2_prof_swap) * ms,
++      (wall - draw_total - double(sr2_prof_copy) - double(sr2_prof_swap)) * ms,
++      double(sr2_prof_acc[0]) * ms, double(sr2_prof_acc[1]) * ms, double(sr2_prof_acc[2]) * ms,
++      double(sr2_prof_acc[3]) * ms, double(sr2_prof_acc[4]) * ms, double(sr2_prof_acc[5]) * ms,
++      double(sr2_prof_acc[6]) * ms, double(sr2_prof_acc[7]) * ms, double(sr2_prof_acc[8]) * ms,
++      double(sr2_prof_acc[9]) * ms);
++  REXGPU_INFO(
++      "SR2 PROF2 idle {:.2f} ms/frame ({:.0f}% of frame) | per frame: index none {:.0f} guest "
++      "{:.0f} converted {:.0f} builtin {:.0f} | vertex streams {:.0f} in-sync {:.0f} same "
++      "{:.0f} requested {:.0f} | no pixel shader {:.0f}",
++      double(g_sr2_prof_idle_ns) * ms, 100.0 * double(g_sr2_prof_idle_ns) / wall,
++      double(sr2_prof_idx[0]) / f, double(sr2_prof_idx[1]) / f, double(sr2_prof_idx[2]) / f,
++      double(sr2_prof_idx[3]) / f, double(sr2_prof_vf[0]) / f, double(sr2_prof_vf[1]) / f,
++      double(sr2_prof_vf[2]) / f, double(sr2_prof_vf[3]) / f, double(sr2_prof_nops) / f);
++  REXGPU_INFO("SR2 PROF3 fps {:.1f} ms {:.2f} drawn {:.0f} | range requests/frame {:.0f} memo hits {:.0f}",
++              f * 1e9 / wall, wall * ms, double(sr2_prof_draws) / f, double(g_sr2_rr_calls) / f,
++              double(g_sr2_rr_hits) / f);
++  g_sr2_rr_calls = g_sr2_rr_hits = 0;
++  g_sr2_prof_idle_ns = 0;
++  for (uint64_t& a : sr2_prof_idx) a = 0;
++  for (uint64_t& a : sr2_prof_vf) a = 0;
++  sr2_prof_nops = 0;
++  if (Sr2CubeFacesConfigured()) {
++    const double cf = sr2_cube_stat_frames ? double(sr2_cube_stat_frames) : 1.0;
++    REXGPU_INFO(
++        "SR2 CUBEAB mode {} fps {:.1f} ms {:.2f} drawn {:.0f} | per frame: surface draws {:.0f} "
++        "skipped {:.0f} face resolves {:.2f} | pattern valid {:.0f}%",
++        sr2_cube_paused ? "all6" : "throttle", f * 1e9 / wall, wall * ms,
++        double(sr2_prof_draws) / f, double(sr2_cube_stat_surface) / f,
++        double(sr2_cube_stat_skipped) / f, double(sr2_cube_stat_faces) / cf,
++        100.0 * double(sr2_cube_stat_valid) / cf);
++    sr2_cube_stat_surface = sr2_cube_stat_skipped = sr2_cube_stat_frames = 0;
++    sr2_cube_stat_valid = sr2_cube_stat_faces = 0;
++    static const bool ab = [] {
++      const char* v = std::getenv("SR2_CUBE_AB");
++      return v && v[0] == '1';
++    }();
++    if (ab) {
++      sr2_cube_paused = !sr2_cube_paused;
++      sr2_cube_valid = sr2_cube_mismatch = false;
++      sr2_cube_prev.clear();
++      sr2_cube_cur.clear();
++    }
++  }
++  for (uint64_t& a : sr2_prof_acc) a = 0;
++  sr2_prof_copy = sr2_prof_swap = sr2_prof_draws = sr2_prof_frames = 0;
++  sr2_prof_last = Sr2ProfNow();
++}
++}  // namespace
++#define SR2_PROF_MARK(i)                              \
++  do {                                                \
++    if (sr2_prof_t) {                                 \
++      const uint64_t sr2_prof_n = Sr2ProfNow();       \
++      sr2_prof_acc[i] += sr2_prof_n - sr2_prof_t;     \
++      sr2_prof_t = sr2_prof_n;                        \
++    }                                                 \
++  } while (0)
++
++
++// SR2 diagnostic: SR2_TRACE=1 logs one whole frame, 45 s after the first swap, as runs of
++// draws that share render state, plus every resolve in between.
++namespace {
++int sr2_trace_state = 0;  // 0 waiting, 1 tracing, 2 done
++std::chrono::steady_clock::time_point sr2_trace_t0;
++bool sr2_trace_t0_set = false;
++std::string sr2_trace_key;
++uint32_t sr2_trace_run = 0;
++uint64_t sr2_trace_ps = 0;
++bool Sr2TraceEnabled() {
++  static const bool on = [] {
++    const char* v = std::getenv("SR2_TRACE");
++    return v && v[0] == '1';
++  }();
++  return on;
++}
++void Sr2TraceFlush() {
++  if (sr2_trace_run) {
++    REXGPU_INFO("SR2T x{} {} ps0={:016X}", sr2_trace_run, sr2_trace_key, sr2_trace_ps);
++  }
++  sr2_trace_run = 0;
++  sr2_trace_key.clear();
++}
++}  // namespace
++
+ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbuffer_width,
+                                       uint32_t frontbuffer_height) {
+   SCOPE_profile_cpu_f("gpu");
++  Sr2ProfReport();
++  Sr2CubeEndFrame();
++  Sr2ProfScope sr2_prof_scope(sr2_prof_swap);
++  if (Sr2TraceEnabled() && sr2_trace_state < 2) {
++    if (!sr2_trace_t0_set) {
++      sr2_trace_t0 = std::chrono::steady_clock::now();
++      sr2_trace_t0_set = true;
++    }
++    if (sr2_trace_state == 1) {
++      Sr2TraceFlush();
++      REXGPU_INFO("SR2T END frame ({}x{} front buffer)", frontbuffer_width, frontbuffer_height);
++      sr2_trace_state = 2;
++    } else if (std::chrono::steady_clock::now() - sr2_trace_t0 > std::chrono::seconds(45)) {
++      REXGPU_INFO("SR2T BEGIN frame");
++      sr2_trace_state = 1;
++    }
++  }
+   vertex_buffers_in_sync_[0] = 0;
+   vertex_buffers_in_sync_[1] = 0;
+ 
+@@ -2275,6 +2496,24 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
+   SCOPE_profile_cpu_f("gpu");
+ #endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES
+ 
++  if (Sr2CubeFacesConfigured()) {
++    // Draws into the reflection surface (pitch 320 at 1x, or its 4x pitch-160 alias used
++    // for clears; depth at EDRAM tile 0x40) while a face is being skipped.
++    const RegisterFile& cube_regs = *register_file_;
++    const auto cube_si = cube_regs.Get<reg::RB_SURFACE_INFO>();
++    const bool cube_surface =
++        cube_regs.Get<reg::RB_DEPTH_INFO>().depth_base == 0x40 &&
++        ((cube_si.surface_pitch == 320 && cube_si.msaa_samples == xenos::MsaaSamples::k1X) ||
++         (cube_si.surface_pitch == 160 && cube_si.msaa_samples == xenos::MsaaSamples::k4X));
++    if (cube_surface) ++sr2_cube_stat_surface;
++    if (cube_surface && !sr2_cube_paused && Sr2CubeSkipNow()) {
++      ++sr2_cube_skipped;
++      ++sr2_cube_stat_skipped;
++      return true;
++    }
++  }
++  uint64_t sr2_prof_t = Sr2ProfOn() ? Sr2ProfNow() : 0;
++  if (sr2_prof_t) ++sr2_prof_draws;
+   ID3D12Device* device = GetD3D12Provider().GetDevice();
+   const RegisterFile& regs = *register_file_;
+ 
+@@ -2331,6 +2570,7 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
+     return false;
+   }
+ 
++  SR2_PROF_MARK(0);
+   // Process primitives.
+   PrimitiveProcessor::ProcessingResult primitive_processing_result;
+   if (!primitive_processor_->Process(primitive_processing_result)) {
+@@ -2342,7 +2582,109 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
+   }
+ 
+   reg::RB_DEPTHCONTROL normalized_depth_control = draw_util::GetNormalizedDepthControl(regs);
++  {
++    // SR2 diagnostic: SR2_NOSTENCIL=1 ignores the stencil test on draws that write color,
++    // to tell whether the black world on the host render target path is a stencil problem.
++    static const bool sr2_no_stencil = [] {
++      const char* v = std::getenv("SR2_NOSTENCIL");
++      return v && v[0] == '1';
++    }();
++    if (sr2_no_stencil && (regs[0x2104] & 0xF)) {
++      normalized_depth_control.stencil_enable = 0;
++    }
++    // SR2 diagnostic: SR2_SKIP_STCLEAR=1 drops the game's stencil-only clears (a 4x MSAA
++    // rectangle with no pixel shader and no depth test), which on the host render target
++    // path force a 1x -> 4x -> 1x round trip of the depth buffer.
++    static const bool sr2_skip_stclear = [] {
++      const char* v = std::getenv("SR2_SKIP_STCLEAR");
++      return v && v[0] == '1';
++    }();
++    // SR2_STCLEAR_1X=1: the proper version of the above. The game clears the stencil of its
++    // 1x depth buffer (pitch 2P) by drawing a rectangle on the same EDRAM as a 4x MSAA
++    // surface of pitch P, which touches every sample of the 1x buffer in a quarter of the
++    // pixels. On the host render target path that means copying the depth buffer 1x -> 4x
++    // and back, and the stencil did not survive it. Here the clear is done directly on the
++    // 1x host render target instead, so there is no round trip and the stencil is right.
++    // Only taken when the last ordinary draw on this depth buffer was 1x with twice the
++    // pitch, and the clear is a plain "always / replace" with a full write mask.
++    static const bool sr2_stclear_1x = [] {
++      const char* v = std::getenv("SR2_STCLEAR_1X");
++      return v && v[0] == '1';
++    }();
++    {
++      static std::unordered_map<uint32_t, uint32_t> last_surface;  // depth base -> surface info
++      const auto si = regs.Get<reg::RB_SURFACE_INFO>();
++      const uint32_t depth_base = regs.Get<reg::RB_DEPTH_INFO>().depth_base;
++      const bool candidate = !pixel_shader && normalized_depth_control.stencil_enable &&
++                             !normalized_depth_control.z_enable &&
++                             si.msaa_samples == xenos::MsaaSamples::k4X;
++      if (!candidate) {
++        // Only draws that really use this depth buffer say what format it is in; a draw
++        // with depth and stencil off can carry a stale depth base.
++        if (normalized_depth_control.z_enable || normalized_depth_control.stencil_enable) {
++          last_surface[depth_base] = si.value;
++        }
++      } else if (sr2_stclear_1x &&
++                 render_target_cache_->GetPath() == RenderTargetCache::Path::kHostRenderTargets) {
++        const auto it = last_surface.find(depth_base);
++        reg::RB_SURFACE_INFO prev;
++        prev.value = it != last_surface.end() ? it->second : 0;
++        const auto srm = regs.Get<reg::RB_STENCILREFMASK>();
++        static uint32_t done = 0, passed = 0;
++        if (it != last_surface.end() && prev.msaa_samples == xenos::MsaaSamples::k1X &&
++            prev.surface_pitch == si.surface_pitch * 2 &&
++            normalized_depth_control.stencilfunc == xenos::CompareFunction::kAlways &&
++            normalized_depth_control.stencilzpass == xenos::StencilOp::kReplace &&
++            srm.stencilwritemask == 0xFF) {
++          // No Update() here (2026-12-04, tests 40-45): the rectangle has no usable
++          // viewport or scissor, so Update() takes its height as the maximum and hands the
++          // depth buffer ownership of the rest of EDRAM, colour buffers included. That, not
++          // the stencil, is what turned the world black. The target is cleared in place.
++          // Diagnostics: SR2_STCLEAR_1X=1u binds the target but does not clear it;
++          // SR2_STVAL=n clears to n instead of the game's value.
++          static const bool sr2_update_only = [] {
++            const char* v = std::getenv("SR2_STCLEAR_1X");
++            return v && v[0] == '1' && v[1] == 'u';
++          }();
++          static const int sr2_stval = [] {
++            const char* v = std::getenv("SR2_STVAL");
++            return v && v[0] ? std::atoi(v) : -1;
++          }();
++          const uint8_t clear_value = sr2_stval >= 0 ? uint8_t(sr2_stval) : uint8_t(srm.stencilref);
++          const uint32_t pitch_tiles =
++              (uint32_t(prev.surface_pitch) + (xenos::kEdramTileWidthSamples - 1)) /
++              xenos::kEdramTileWidthSamples;
++          const bool ok = sr2_update_only ||
++                          render_target_cache_->Sr2ClearBoundStencil(depth_base, pitch_tiles,
++                                                                     clear_value);
++          if (ok) {
++            if (sr2_trace_state == 1) {
++              Sr2TraceFlush();
++              REXGPU_INFO("SR2T STCLEAR1X di={:08X} si={:08X} srm={:08X}", regs[0x2002], si.value,
++                          srm.value);
++            }
++            if (done++ < 3) {
++              REXGPU_INFO("SR2 stencil clear done at 1x: depth base {}, pitch {} -> {}, value {}",
++                          depth_base, uint32_t(si.surface_pitch), uint32_t(prev.surface_pitch),
++                          uint32_t(srm.stencilref));
++            }
++            return true;
++          }
++        } else if (passed++ < 6) {
++          REXGPU_INFO("SR2 stencil clear left as drawn: depth base {}, si {:08X}, last {:08X}, "
++                      "dc {:08X}, refmask {:08X}",
++                      depth_base, si.value, prev.value, normalized_depth_control.value, srm.value);
++        }
++      }
++    }
++    if (sr2_skip_stclear && !pixel_shader && normalized_depth_control.stencil_enable &&
++        !normalized_depth_control.z_enable &&
++        regs.Get<reg::RB_SURFACE_INFO>().msaa_samples == xenos::MsaaSamples::k4X) {
++      return true;
++    }
++  }
+ 
++  SR2_PROF_MARK(1);
+   // Shader modifications.
+   uint32_t ps_param_gen_pos = UINT32_MAX;
+   uint32_t interpolator_mask =
+@@ -2360,6 +2702,7 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
+                 *pixel_shader, interpolator_mask, ps_param_gen_pos, normalized_depth_control)
+           : DxbcShaderTranslator::Modification(0);
+ 
++  SR2_PROF_MARK(2);
+   // Set up the render targets - this may perform dispatches and draws.
+   uint32_t normalized_color_mask =
+       pixel_shader ? draw_util::GetNormalizedColorMask(regs, pixel_shader->writes_color_targets())
+@@ -2369,6 +2712,7 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
+     return false;
+   }
+ 
++  SR2_PROF_MARK(3);
+   // Create the pipeline (for this, need the actually used render target formats
+   // from the render target cache), translating the shaders - doing this now to
+   // obtain the used textures.
+@@ -2390,6 +2734,27 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
+   } else {
+     bound_depth_and_color_render_target_bits = 0;
+   }
++  if (sr2_trace_state == 1) {
++    char sr2_k[320];
++    std::snprintf(sr2_k, sizeof(sr2_k),
++                  "si=%08X c0=%08X c1=%08X di=%08X cm=%04X ncm=%04X bound=%02X bl0=%08X "
++                  "dc=%08X cc=%08X sbr=%08X wo=%08X psw=%X srm=%08X srmbf=%08X fmt=%X/%X",
++                  regs[0x2000], regs[0x2001], regs[0x2003], regs[0x2002], regs[0x2104] & 0xFFFF,
++                  normalized_color_mask, bound_depth_and_color_render_target_bits, regs[0x2201],
++                  normalized_depth_control.value, regs[0x2202], regs[0x2082], regs[0x2080],
++                  pixel_shader ? pixel_shader->writes_color_targets() : 0u,
++                  regs[XE_GPU_REG_RB_STENCILREFMASK], regs[XE_GPU_REG_RB_STENCILREFMASK_BF],
++                  bound_depth_and_color_render_target_bits
++                      ? bound_depth_and_color_render_target_formats[0] : 0u,
++                  bound_depth_and_color_render_target_bits
++                      ? bound_depth_and_color_render_target_formats[1] : 0u);
++    if (sr2_trace_key != sr2_k) {
++      Sr2TraceFlush();
++      sr2_trace_key = sr2_k;
++      sr2_trace_ps = pixel_shader ? pixel_shader->ucode_data_hash() : 0;
++    }
++    ++sr2_trace_run;
++  }
+   void* pipeline_handle;
+   ID3D12RootSignature* root_signature;
+   if (!pipeline_cache_->ConfigurePipeline(
+@@ -2403,12 +2768,14 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
+     return true;
+   }
+ 
++  SR2_PROF_MARK(4);
+   // Update the textures - this may bind pipelines.
+   uint32_t used_texture_mask =
+       vertex_shader->GetUsedTextureMaskAfterTranslation() |
+       (pixel_shader != nullptr ? pixel_shader->GetUsedTextureMaskAfterTranslation() : 0);
+   texture_cache_->RequestTextures(used_texture_mask);
+ 
++  SR2_PROF_MARK(5);
+   // Bind the pipeline after configuring it and doing everything that may bind
+   // other pipelines.
+   if (current_guest_pipeline_ != pipeline_handle) {
+@@ -2469,10 +2836,12 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
+                              primitive_processing_result.host_shader_index_endian, viewport_info,
+                              used_texture_mask, normalized_depth_control, normalized_color_mask);
+ 
++  SR2_PROF_MARK(6);
+   // Update constant buffers, descriptors and root parameters.
+   if (!UpdateBindings(vertex_shader, pixel_shader, root_signature, memexport_used)) {
+     return false;
+   }
++  SR2_PROF_MARK(7);
+   // Must not call anything that can change the descriptor heap from now on!
+ 
+   // Ensure vertex buffers are resident.
+@@ -2484,7 +2853,9 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
+       vfetch_bits_remaining &= ~(uint32_t(1) << j);
+       uint32_t vfetch_index = i * 32 + j;
+       uint64_t vfetch_bit = uint64_t(1) << (vfetch_index & 63);
++      ++sr2_prof_vf[0];
+       if (vertex_buffers_in_sync_[vfetch_index >> 6] & vfetch_bit) {
++        ++sr2_prof_vf[1];
+         continue;
+       }
+       xenos::xe_gpu_vertex_fetch_t vfetch_constant = regs.GetVertexFetch(vfetch_index);
+@@ -2509,8 +2880,10 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
+       VertexBufferState& state = vertex_buffer_states_[vfetch_index];
+       if (state.address == vfetch_constant.address && state.size == vfetch_constant.size) {
+         vertex_buffers_in_sync_[vfetch_index >> 6] |= vfetch_bit;
++        ++sr2_prof_vf[2];
+         continue;
+       }
++      ++sr2_prof_vf[3];
+       if (!shared_memory_->RequestRange(vfetch_constant.address << 2, vfetch_constant.size << 2)) {
+         REXGPU_ERROR(
+             "Failed to request vertex buffer at 0x{:08X} (size {}) in the "
+@@ -2617,6 +2990,14 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
+   SetPrimitiveTopology(primitive_topology);
+   // Must not call anything that may change the primitive topology from now on!
+ 
++  SR2_PROF_MARK(8);
++  {
++    using IbType = PrimitiveProcessor::ProcessedIndexBufferType;
++    const IbType ib = primitive_processing_result.index_buffer_type;
++    ++sr2_prof_idx[ib == IbType::kNone ? 0 : ib == IbType::kGuestDMA ? 1
++                   : ib == IbType::kHostConverted ? 2 : 3];
++    if (!pixel_shader) ++sr2_prof_nops;
++  }
+   // Draw.
+   if (primitive_processing_result.index_buffer_type ==
+       PrimitiveProcessor::ProcessedIndexBufferType::kNone) {
+@@ -2727,6 +3108,7 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
+     }
+   }
+ 
++  SR2_PROF_MARK(9);
+   return true;
+ }
+ 
+@@ -2871,9 +3253,35 @@ bool D3D12CommandProcessor::IssueDraw_MemexportReadbackFastPath(uint32_t total_s
+ }
+ 
+ bool D3D12CommandProcessor::IssueCopy() {
++  Sr2ProfScope sr2_prof_scope(sr2_prof_copy);
++  if (Sr2CubeFacesPerFrame()) {
++    const RegisterFile& cube_regs = *register_file_;
++    const auto cube_si = cube_regs.Get<reg::RB_SURFACE_INFO>();
++    if (cube_si.surface_pitch == 320 && cube_si.msaa_samples == xenos::MsaaSamples::k1X &&
++        cube_regs.Get<reg::RB_DEPTH_INFO>().depth_base == 0x40) {
++      const bool is_face =
++          cube_regs.Get<reg::RB_COPY_DEST_INFO>().copy_dest_format == xenos::ColorFormat::k_5_6_5 &&
++          (cube_regs[XE_GPU_REG_RB_COPY_DEST_PITCH] & 0x3FFF) == 256;
++      const bool skip = Sr2CubeSkipNow();
++      const size_t k = sr2_cube_cur.size();
++      if (sr2_cube_valid && (k >= sr2_cube_prev.size() || bool(sr2_cube_prev[k]) != is_face)) {
++        sr2_cube_mismatch = true;  // the frame is not laid out like the last one
++      }
++      sr2_cube_cur.push_back(is_face ? 1 : 0);
++      if (skip && is_face) {
++        return true;  // face not redrawn this frame: its texture keeps the old image
++      }
++    }
++  }
+ #if XE_GPU_FINE_GRAINED_DRAW_SCOPES
+   SCOPE_profile_cpu_f("gpu");
+ #endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES
++  if (sr2_trace_state == 1) {
++    Sr2TraceFlush();
++    const RegisterFile& sr2_regs = *register_file_;
++    REXGPU_INFO("SR2T COPY si={:08X} c0={:08X} di={:08X} ctl={:08X} dest={:08X}", sr2_regs[0x2000],
++                sr2_regs[0x2001], sr2_regs[0x2002], sr2_regs[0x2318], sr2_regs[0x2319]);
++  }
+   if (!BeginSubmission(true)) {
+     return false;
+   }
+@@ -3597,6 +4005,42 @@ void D3D12CommandProcessor::UpdateSystemConstantValues(
+   auto pa_su_sc_mode_cntl = regs.Get<reg::PA_SU_SC_MODE_CNTL>();
+   auto rb_alpha_ref = regs.Get<float>(XE_GPU_REG_RB_ALPHA_REF);
+   auto rb_colorcontrol = regs.Get<reg::RB_COLORCONTROL>();
++  {
++    // SR2 diagnostic for foliage / chain-link drawn as opaque black quads: log each distinct
++    // alpha test / alpha-to-mask setup once, and SR2_ALPHA=1 turns alpha-to-mask draws into
++    // a plain alpha test (> 0.5); SR2_ALPHA=2 forces the reference of existing alpha tests
++    // to 0.5.
++    static const int sr2_alpha = [] {
++      const char* v = std::getenv("SR2_ALPHA");
++      return v ? std::atoi(v) : 0;
++    }();
++    static uint64_t sr2_alpha_seen[24];
++    static uint32_t sr2_alpha_seen_count = 0;
++    uint32_t sr2_ref_bits;
++    std::memcpy(&sr2_ref_bits, &rb_alpha_ref, 4);
++    uint64_t sr2_k = (uint64_t(rb_colorcontrol.value & 0xFF00003F) << 32) | sr2_ref_bits;
++    bool sr2_new = sr2_alpha_seen_count < 24;
++    for (uint32_t i = 0; sr2_new && i < sr2_alpha_seen_count; ++i) {
++      sr2_new = sr2_alpha_seen[i] != sr2_k;
++    }
++    if (sr2_new) {
++      sr2_alpha_seen[sr2_alpha_seen_count++] = sr2_k;
++      REXGPU_INFO("SR2 alpha setup: colorcontrol {:08X} (test {} func {} to_mask {}) ref {} msaa {}x",
++                  rb_colorcontrol.value, uint32_t(rb_colorcontrol.alpha_test_enable),
++                  uint32_t(rb_colorcontrol.alpha_func),
++                  uint32_t(rb_colorcontrol.alpha_to_mask_enable), rb_alpha_ref,
++                  uint32_t(1) << uint32_t(regs.Get<reg::RB_SURFACE_INFO>().msaa_samples));
++    }
++    if (sr2_alpha == 1 && rb_colorcontrol.alpha_to_mask_enable) {
++      rb_colorcontrol.alpha_to_mask_enable = 0;
++      rb_colorcontrol.alpha_test_enable = 1;
++      rb_colorcontrol.alpha_func = xenos::CompareFunction::kGreater;
++      rb_alpha_ref = 0.5f;
++    } else if (sr2_alpha == 2 && rb_colorcontrol.alpha_test_enable &&
++               rb_colorcontrol.alpha_func != xenos::CompareFunction::kAlways) {
++      rb_alpha_ref = 0.5f;
++    }
++  }
+   auto rb_depth_info = regs.Get<reg::RB_DEPTH_INFO>();
+   auto rb_stencilrefmask = regs.Get<reg::RB_STENCILREFMASK>();
+   auto rb_stencilrefmask_bf = regs.Get<reg::RB_STENCILREFMASK>(XE_GPU_REG_RB_STENCILREFMASK_BF);
+diff --git a/src/graphics/d3d12/pipeline_cache.cpp b/src/graphics/d3d12/pipeline_cache.cpp
+index 8e6b854..13ddfdc 100644
+--- a/src/graphics/d3d12/pipeline_cache.cpp
++++ b/src/graphics/d3d12/pipeline_cache.cpp
+@@ -12,6 +12,7 @@
+ #include "thirdparty/dxbc/DXBCChecksum.h"
+ 
+ #include <algorithm>
++#include <cstdlib>
+ #include <atomic>
+ #include <cinttypes>
+ #include <cmath>
+@@ -1470,6 +1471,26 @@ bool PipelineCache::GetCurrentStateDescription(
+           description_out.stencil_back_pass_op = description_out.stencil_front_pass_op;
+           description_out.stencil_back_func = description_out.stencil_front_func;
+         }
++        // SR2 diagnostic: SR2_STENCIL_SWAP=1 exchanges the front and back face stencil
++        // settings, to test whether the host sees the faces the other way round.
++        static const bool sr2_stencil_swap = [] {
++          const char* v = std::getenv("SR2_STENCIL_SWAP");
++          return v && v[0] == '1';
++        }();
++        if (sr2_stencil_swap && stencil_backface_enable) {
++          const xenos::StencilOp f_fail = description_out.stencil_front_fail_op;
++          const xenos::StencilOp f_zfail = description_out.stencil_front_depth_fail_op;
++          const xenos::StencilOp f_pass = description_out.stencil_front_pass_op;
++          const xenos::CompareFunction f_func = description_out.stencil_front_func;
++          description_out.stencil_front_fail_op = description_out.stencil_back_fail_op;
++          description_out.stencil_front_depth_fail_op = description_out.stencil_back_depth_fail_op;
++          description_out.stencil_front_pass_op = description_out.stencil_back_pass_op;
++          description_out.stencil_front_func = description_out.stencil_back_func;
++          description_out.stencil_back_fail_op = f_fail;
++          description_out.stencil_back_depth_fail_op = f_zfail;
++          description_out.stencil_back_pass_op = f_pass;
++          description_out.stencil_back_func = f_func;
++        }
+       }
+       // If not binding the DSV, ignore the format in the hash.
+       if (description_out.depth_func != xenos::CompareFunction::kAlways ||
+diff --git a/src/graphics/d3d12/render_target_cache.cpp b/src/graphics/d3d12/render_target_cache.cpp
+index dd321a5..b7208cc 100644
+--- a/src/graphics/d3d12/render_target_cache.cpp
++++ b/src/graphics/d3d12/render_target_cache.cpp
+@@ -1089,6 +1089,32 @@ bool D3D12RenderTargetCache::Update(bool is_rasterization_done,
+   return true;
+ }
+ 
++bool D3D12RenderTargetCache::Sr2ClearBoundStencil(uint32_t base_tiles,
++                                                  uint32_t pitch_tiles_at_32bpp,
++                                                  uint8_t stencil) {
++  if (GetPath() != Path::kHostRenderTargets) {
++    return false;
++  }
++  RenderTarget* depth_rt = last_update_accumulated_render_targets()[0];
++  if (!depth_rt) {
++    return false;
++  }
++  const RenderTargetKey key = depth_rt->key();
++  if (!key.is_depth || key.base_tiles != base_tiles ||
++      key.pitch_tiles_at_32bpp != pitch_tiles_at_32bpp ||
++      key.msaa_samples != xenos::MsaaSamples::k1X) {
++    return false;
++  }
++  D3D12RenderTarget& d3d12_rt = *static_cast<D3D12RenderTarget*>(depth_rt);
++  command_processor_.PushTransitionBarrier(
++      d3d12_rt.resource(), d3d12_rt.SetResourceState(D3D12_RESOURCE_STATE_DEPTH_WRITE),
++      D3D12_RESOURCE_STATE_DEPTH_WRITE);
++  command_processor_.SubmitBarriers();
++  command_processor_.GetDeferredCommandList().D3DClearDepthStencilView(
++      d3d12_rt.descriptor_draw().GetHandle(), D3D12_CLEAR_FLAG_STENCIL, 0.0f, stencil, 0, nullptr);
++  return true;
++}
++
+ void D3D12RenderTargetCache::WriteEdramRawSRVDescriptor(D3D12_CPU_DESCRIPTOR_HANDLE handle) {
+   const ui::d3d12::D3D12Provider& provider = command_processor_.GetD3D12Provider();
+   ID3D12Device* device = provider.GetDevice();
+diff --git a/src/graphics/pipeline/render_target/cache.cpp b/src/graphics/pipeline/render_target/cache.cpp
+index 953c5fd..400b30b 100644
+--- a/src/graphics/pipeline/render_target/cache.cpp
++++ b/src/graphics/pipeline/render_target/cache.cpp
+@@ -9,6 +9,7 @@
+  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
+  */
+ 
++#include <cstdlib>
+ #include <algorithm>
+ #include <cmath>
+ #include <cstring>
+@@ -527,6 +528,26 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
+     while (rex::bit_scan_forward(rts_other_remaining, &rt_other_index)) {
+       rts_other_remaining &= ~(uint32_t(1) << rt_other_index);
+       if (edram_bases[rt_other_index] == edram_base) {
++        // SR2: report color/color and color/depth base collisions (first 16), and with
++        // SR2_RT_DUP=last keep the higher-index color target instead of the lower one
++        // (what the real hardware and the ROV path end up showing: the last write wins).
++        static const bool sr2_keep_last = [] {
++          const char* v = std::getenv("SR2_RT_DUP");
++          return v && v[0] == 'l';
++        }();
++        static uint32_t sr2_dup_logged = 0;
++        if (sr2_dup_logged < 16) {
++          ++sr2_dup_logged;
++          REXGPU_INFO(
++              "SR2 RT collision: slot {} and slot {} (0 = depth, 1.. = color 0..) both at EDRAM "
++              "base {}, color mask {:04X}, pitch {} msaa {}x, keep_last {}",
++              rt_index, rt_other_index, edram_base, normalized_color_mask, pitch_pixels,
++              uint32_t(1) << uint32_t(msaa_samples), sr2_keep_last);
++        }
++        if (sr2_keep_last && rt_other_index != 0 && rt_other_index > rt_index) {
++          depth_and_color_rts_used_bits &= ~(uint32_t(1) << rt_index);
++          break;
++        }
+         depth_and_color_rts_used_bits &= ~(uint32_t(1) << rt_other_index);
+       }
+     }
+@@ -1155,7 +1176,7 @@ RenderTargetCache::RenderTarget* RenderTargetCache::GetOrCreateRenderTarget(Rend
+     uint32_t width = key.GetWidth();
+     uint32_t height = GetRenderTargetHeight(key.pitch_tiles_at_32bpp, key.msaa_samples);
+     if (render_target) {
+-      REXGPU_DEBUG(
++      REXGPU_INFO(
+           "Created a {}x{} {}xMSAA {} render target with guest format {} at "
+           "EDRAM base {}",
+           width, height, uint32_t(1) << uint32_t(key.msaa_samples),
+diff --git a/src/graphics/shared_memory.cpp b/src/graphics/shared_memory.cpp
+index ec0df7c..5d4443a 100644
+--- a/src/graphics/shared_memory.cpp
++++ b/src/graphics/shared_memory.cpp
+@@ -20,6 +20,29 @@
+ #include <rex/math.h>
+ #include <rex/memory.h>
+ 
++#include <atomic>
++#include <cstdlib>
++
++// SR2 experiment: SR2_RR_MEMO=1 remembers single-range requests and skips a repeat while no
++// page has been invalidated since (the epoch below is bumped wherever valid bits are
++// cleared), so the result is the same as asking again. Counters are for the profiler.
++uint64_t g_sr2_rr_calls = 0, g_sr2_rr_hits = 0;
++namespace {
++std::atomic<uint64_t> sr2_rr_epoch{1};
++struct Sr2RrEntry {
++  uint32_t start, length;
++  uint64_t epoch;
++};
++Sr2RrEntry sr2_rr_memo[2048] = {};
++bool Sr2RrMemoOn() {
++  static const bool on = [] {
++    const char* v = std::getenv("SR2_RR_MEMO");
++    return v && v[0] == '1';
++  }();
++  return on;
++}
++}  // namespace
++
+ namespace rex::graphics {
+ 
+ SharedMemory::SharedMemory(memory::Memory& memory) : memory_(memory) {
+@@ -92,6 +115,7 @@ void SharedMemory::ShutdownCommon() {
+ void SharedMemory::InvalidateAllPages() {
+   auto global_lock = global_critical_region_.Acquire();
+ 
++  sr2_rr_epoch.fetch_add(1, std::memory_order_relaxed);
+   std::fill(system_page_flags_valid_.begin(), system_page_flags_valid_.end(), uint64_t(0));
+   std::fill(system_page_flags_valid_and_gpu_written_.begin(),
+             system_page_flags_valid_and_gpu_written_.end(), uint64_t(0));
+@@ -102,6 +126,7 @@ void SharedMemory::SetSystemPageBlocksValidWithGpuDataWritten() {
+ 
+   // Pages that are valid only because the CPU uploaded them lose their valid
+   // bit here, so the next frame re-reads them from guest memory.
++  sr2_rr_epoch.fetch_add(1, std::memory_order_relaxed);
+   system_page_flags_valid_ = system_page_flags_valid_and_gpu_written_;
+ }
+ 
+@@ -470,7 +495,23 @@ bool SharedMemory::RequestRanges(const std::pair<uint32_t, uint32_t>* ranges, si
+ 
+ bool SharedMemory::RequestRange(uint32_t start, uint32_t length) {
+   std::pair<uint32_t, uint32_t> range(start, length);
+-  return RequestRanges(&range, 1);
++  ++g_sr2_rr_calls;
++  if (!length || !Sr2RrMemoOn()) {
++    return RequestRanges(&range, 1);
++  }
++  Sr2RrEntry& e = sr2_rr_memo[((start >> 2) * 2654435761u ^ length) >> 21];
++  const uint64_t epoch = sr2_rr_epoch.load(std::memory_order_relaxed);
++  if (e.epoch == epoch && e.start == start && e.length == length) {
++    ++g_sr2_rr_hits;
++    return true;
++  }
++  if (!RequestRanges(&range, 1)) {
++    return false;
++  }
++  e.start = start;
++  e.length = length;
++  e.epoch = epoch;
++  return true;
+ }
+ 
+ std::pair<uint32_t, uint32_t> SharedMemory::MemoryInvalidationCallbackThunk(
+@@ -525,6 +566,7 @@ std::pair<uint32_t, uint32_t> SharedMemory::MemoryInvalidationCallback(
+       invalidate_bits &= (uint64_t(1) << ((page_last & 63) + 1)) - 1;
+     }
+     system_page_flags_valid_[i] &= ~invalidate_bits;
++    sr2_rr_epoch.fetch_add(1, std::memory_order_relaxed);
+     system_page_flags_valid_and_gpu_written_[i] &= ~invalidate_bits;
+   }
+ 
+diff --git a/src/graphics/util/draw.cpp b/src/graphics/util/draw.cpp
+index 305380e..264c947 100644
+--- a/src/graphics/util/draw.cpp
++++ b/src/graphics/util/draw.cpp
+@@ -9,8 +9,10 @@
+  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
+  */
+ 
++#include <atomic>
+ #include <algorithm>
+ #include <cmath>
++#include <unordered_set>
+ 
+ #include <rex/assert.h>
+ #include <rex/cvar.h>
+@@ -834,6 +836,38 @@ bool GetResolveInfo(const RegisterFile& regs, const memory::Memory& memory,
+   GetScissor(regs, scissor, false);
+   int32_t scissor_right = int32_t(scissor.offset[0] + scissor.extent[0]);
+   int32_t scissor_bottom = int32_t(scissor.offset[1] + scissor.extent[1]);
++  // SR2 (2026-11-29): predicated tiling. Saints Row 2 renders 960x640 as two 480-wide
++  // tiles and rewrites the resolve rectangle's vertices in place between tiles. The
++  // window offset and destination base come from the command stream and are right for
++  // the tile being processed, but the CPU-written vertices can already be the other
++  // tile's (measured: verts 480..960 with offset 0, verts 0..480 with offset -480), so
++  // the rectangle lands wholly outside the scissor and the resolve was dropped. A
++  // rectangle that misses the scissor completely is never a valid resolve, so move it
++  // onto the scissor origin and keep its size.
++  {
++    static std::atomic<uint32_t> sr2_moved{0};
++    bool moved = false;
++    int32_t sl = int32_t(scissor.offset[0]), st = int32_t(scissor.offset[1]);
++    if (x1 > x0 && scissor_right > sl && (x1 <= sl || x0 >= scissor_right)) {
++      int32_t w = x1 - x0;
++      x0 = sl;
++      x1 = std::min(sl + w, scissor_right);
++      moved = true;
++    }
++    if (y1 > y0 && scissor_bottom > st && (y1 <= st || y0 >= scissor_bottom)) {
++      int32_t h = y1 - y0;
++      y0 = st;
++      y1 = std::min(st + h, scissor_bottom);
++      moved = true;
++    }
++    if (moved) {
++      uint32_t n = sr2_moved.fetch_add(1);
++      if (n < 4 || (n & 0xFFFF) == 0) {
++        REXGPU_WARN("Resolve rectangle missed the scissor; moved to x {}..{} y {}..{} (x{})", x0, x1,
++                    y0, y1, n + 1);
++      }
++    }
++  }
+   x0 = std::clamp(x0, int32_t(scissor.offset[0]), scissor_right);
+   y0 = std::clamp(y0, int32_t(scissor.offset[1]), scissor_bottom);
+   x1 = std::clamp(x1, int32_t(scissor.offset[0]), scissor_right);
+@@ -884,7 +918,28 @@ bool GetResolveInfo(const RegisterFile& regs, const memory::Memory& memory,
+ 
+   assert_true(x0 < x1 && y0 < y1);
+   if (x0 >= x1 || y0 >= y1) {
+-    REXGPU_ERROR("Resolve region is empty");
++    // SR2 diagnostic (2026-11-29): print the inputs for the first few, then go quiet.
++    static std::atomic<uint32_t> sr2_empty_resolves{0};
++    uint32_t sr2_n = sr2_empty_resolves.fetch_add(1);
++    if (sr2_n < 48) {
++      float vg[6];
++      for (int i = 0; i < 6; ++i) vg[i] = xenos::GpuSwap(vertices_guest[i], fetch.endian);
++      auto sr2_mode = regs.Get<reg::PA_SU_SC_MODE_CNTL>();
++      REXGPU_ERROR(
++          "Resolve region is empty #{}: verts ({},{}) ({},{}) ({},{}) half_px {} | win_off_en {} "
++          "win_off ({},{}) | scissor off ({},{}) ext ({},{}) | pitch {} msaa {} | final x {}..{} y {}..{} "
++          "| copy_ctl {:08X} dest_info {:08X} dest_pitch {:08X} dest_base {:08X} surf_info {:08X}",
++          sr2_n, vg[0], vg[1], vg[2], vg[3], vg[4], vg[5], half_pixel_offset,
++          uint32_t(sr2_mode.vtx_window_offset_enable), int32_t(pa_sc_window_offset.window_x_offset),
++          int32_t(pa_sc_window_offset.window_y_offset), scissor.offset[0], scissor.offset[1],
++          scissor.extent[0], scissor.extent[1], uint32_t(rb_surface_info.surface_pitch),
++          uint32_t(rb_surface_info.msaa_samples), x0, x1, y0, y1,
++          regs[XE_GPU_REG_RB_COPY_CONTROL], regs[XE_GPU_REG_RB_COPY_DEST_INFO],
++          regs[XE_GPU_REG_RB_COPY_DEST_PITCH], regs[XE_GPU_REG_RB_COPY_DEST_BASE],
++          regs[XE_GPU_REG_RB_SURFACE_INFO]);
++    } else if ((sr2_n & 0x3FFF) == 0) {
++      REXGPU_ERROR("Resolve region is empty (x{} so far)", sr2_n);
++    }
+     return false;
+   }
+ 
+@@ -1107,6 +1162,37 @@ bool GetResolveInfo(const RegisterFile& regs, const memory::Memory& memory,
+                      xenos::ColorRenderTargetFormat(color_edram_info.format)),
+       dest_format_info.name, rb_copy_dest_base, copy_dest_extent_start, copy_dest_extent_end);
+ 
++  // SR2 diagnostic: every distinct resolve once (first 96), to compare render paths.
++  {
++    static std::unordered_set<uint64_t> sr2_seen;
++    uint64_t k = uint64_t(uint32_t(x0)) | (uint64_t(uint32_t(y0)) << 12) |
++                 (uint64_t(uint32_t(x1)) << 24) | (uint64_t(uint32_t(y1)) << 36);
++    k = k * 0x9E3779B97F4A7C15ull + (is_depth ? depth_edram_info.packed : color_edram_info.packed);
++    k = k * 0x9E3779B97F4A7C15ull + rb_copy_dest_base;
++    k = k * 0x9E3779B97F4A7C15ull + (uint32_t(dest_format) | (uint32_t(exp_bias + 64) << 8) |
++                                     (uint32_t(rb_copy_control.copy_src_select) << 16) |
++                                     (uint32_t(rb_copy_control.color_clear_enable) << 20) |
++                                     (uint32_t(rb_copy_control.depth_clear_enable) << 21));
++    if (sr2_seen.size() < 96 && sr2_seen.insert(k).second) {
++      REXGPU_INFO(
++          "SR2 resolve #{}: {},{}..{},{} src {} {} base {} pitch {} msaa {}x sel {} -> {} at "
++          "0x{:08X} pitch {} exp_bias {} clear c{} d{} (color 0x{:08X} depth 0x{:08X})",
++          sr2_seen.size(), x0, y0, x1, y1, is_depth ? "depth" : "color",
++          is_depth ? xenos::GetDepthRenderTargetFormatName(
++                         xenos::DepthRenderTargetFormat(depth_edram_info.format))
++                   : xenos::GetColorRenderTargetFormatName(
++                         xenos::ColorRenderTargetFormat(color_edram_info.format)),
++          uint32_t(is_depth ? depth_edram_info.base_tiles : color_edram_info.base_tiles),
++          uint32_t(rb_surface_info.surface_pitch),
++          uint32_t(1) << uint32_t(rb_surface_info.msaa_samples),
++          uint32_t(rb_copy_control.copy_src_select), dest_format_info.name, rb_copy_dest_base,
++          uint32_t(rb_copy_dest_pitch.copy_dest_pitch), exp_bias,
++          uint32_t(rb_copy_control.color_clear_enable),
++          uint32_t(rb_copy_control.depth_clear_enable), info_out.rb_color_clear,
++          info_out.rb_depth_clear);
++    }
++  }
++
+   return true;
+ }
+ 
+diff --git a/src/kernel/xam/apps/xmp_app.cpp b/src/kernel/xam/apps/xmp_app.cpp
+index a5e9088..7475160 100644
+--- a/src/kernel/xam/apps/xmp_app.cpp
++++ b/src/kernel/xam/apps/xmp_app.cpp
+@@ -343,8 +343,13 @@ X_HRESULT XmpApp::DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
+       auto info = memory_->TranslateVirtual(args->info_ptr);
+       assert_true(args->xmp_client == 0x00000002);
+       assert_zero(args->unk_ptr);
+-      REXKRNL_ERROR("XMPGetInfo?({:08X}, {:08X})", uint32_t(args->unk_ptr),
+-                    uint32_t(args->info_ptr));
++      // SR2: the game polls this about 30 times a second; log the first three only.
++      static uint32_t sr2_xmp_get_info_logged = 0;
++      if (sr2_xmp_get_info_logged < 3) {
++        ++sr2_xmp_get_info_logged;
++        REXKRNL_ERROR("XMPGetInfo?({:08X}, {:08X})", uint32_t(args->unk_ptr),
++                      uint32_t(args->info_ptr));
++      }
+       if (!active_playlist_) {
+         return X_E_FAIL;
+       }
