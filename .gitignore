@@ -16,6 +16,7 @@
 !/Bench-SR2.ps1
 !/Mem-SR2.ps1
 !/Auto-SR2.ps1
+!/SR2-BuildGuard.ps1
 !/sr2-recomp/
 !/launcher/
 !/Package-SR2Launcher.ps1

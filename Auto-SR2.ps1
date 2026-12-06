@@ -19,6 +19,7 @@ $Q = Join-Path $Auto 'queue'; $D = Join-Path $Auto 'done'; $O = Join-Path $Auto 
 foreach ($p in $Q, $D, $O) { New-Item -ItemType Directory -Force $p | Out-Null }
 Remove-Item (Join-Path $Auto 'stop') -ErrorAction SilentlyContinue
 $Llvm = 'C:\Program Files\LLVM\bin'; if (Test-Path $Llvm) { $env:PATH = "$Llvm;$env:PATH" }
+. (Join-Path $Root 'SR2-BuildGuard.ps1')
 
 Add-Type -AssemblyName System.Drawing
 Add-Type @'
@@ -77,7 +78,8 @@ while (-not (Test-Path (Join-Path $Auto 'stop'))) {
         }
         if ($good -and $job.build -ne $false) {
             $res.stage = 'game build'
-            if ((Build $Root @('--build', $Bld) $bLog) -ne 0) { $good = $false }
+            if (-not (Test-SR2Toolchain $Root) -or (Build $Root @('--build', $Bld) $bLog) -ne 0 -or
+                -not (Test-SR2Toolchain $Root)) { $good = $false }
         }
         if (-not $good) { $res.errors = ErrLines $bLog }
         elseif (-not (Test-Path $Exe)) { $good = $false; $res.errors = @('sr2.exe missing after build') + (ErrLines $bLog) }

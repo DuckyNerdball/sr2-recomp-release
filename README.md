@@ -31,6 +31,8 @@ administrator prompt) and means you accept Microsoft's Visual Studio licence ter
 - If setup fails, the reason is in `install.log` beside the setup package.
 
 ## Credits
-ReXGlue SDK (the build uses sp00nznet's `saintsrow` branch plus `sr2-recomp/patches/rexglue-sdk.patch`).
-Project layout follows sp00nznet/saintsrow (MIT). Saints Row 2 is the property of its rights holders; this
-project is not affiliated with or endorsed by them.
+Recompilation, renderer fixes and dev menu: Hayden (DuckyNerdball).
+ReXGlue SDK by Tom Clay and contributors (derived from Xenia), using sp00nznet's `saintsrow` branch plus
+`sr2-recomp/patches/rexglue-sdk.patch`. Project layout and setup script follow sp00nznet/saintsrow (MIT).
+Disc extraction uses sp00nznet/360tools. Saints Row 2 belongs to its rights holders; this project is not
+affiliated with or endorsed by them.

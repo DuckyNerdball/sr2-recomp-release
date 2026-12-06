@@ -26,6 +26,10 @@
 #include <rex/system/xmemory.h>
 
 #include "sr2_dev.h"
+#include "sr2_lua.h"
+#include "sr2_dash.h"
+#include "sr2_statue.h"
+#include "sr2_powers.h"
 
 namespace {
 
@@ -426,6 +430,10 @@ REX_EXTERN(sub_829378B8) {
     }
   }
   DevMenuGameCalls(ctx, base);
+  sr2powers::Tick(ctx, base);  // Force powers, SR2_POWERS=0 = off
+  sr2dash::Tick(ctx, base);    // Force dash, SR2_DASH=0 = off
+  sr2statue::Tick(ctx, base);  // statue camera + player snapshot, SR2_STATUE=0 = off
+  sr2lua::Tick(ctx, base);  // live Lua console (run\lua_in.txt), SR2_LUA=0 = off
   CarJumpAndAirControl(ctx, base);
   // Vehicle-mounted weapons on foot (see sr2_dev.h). On by default; SR2_VEH_ONFOOT=0 starts
   // with it off.
@@ -666,6 +674,32 @@ static void DumpResolvesOnce() {
 // "spawn in front" on, stage 2 instead creates a second car of the same kind a few metres
 // ahead of the player (the model is now in memory, so it appears), then destroys the hidden
 // one the same way the original does, and ends the state machine.
+// sub_828E5EC8: sets up the sound engine's mixer threads. The game runs it twice: at boot and
+// again when the title screen loads, after shutting the first engine down. It re-initialises
+// its three static events by writing their headers directly, which on a console also clears
+// them. Here the kernel keeps one host event per guest address, and the "mix done" event
+// (0x83716C6C) is still set from the old mixer thread's exit. The new engine's first render
+// callback then returns before the mix is done, the mixer thread reads that as a shutdown and
+// exits, and every later callback waits for ever: no sound from the title screen on.
+// Clear the two auto-reset events before the game re-initialises them.
+extern "C" void __imp__sub_828E5EC8(PPCContext& ctx, uint8_t* base);
+DECLARE_REX_FUNC(__imp__KeResetEvent);
+REX_EXTERN(sub_828E5EC8) {
+  const PPCContext saved = ctx;
+  int cleared = 0;
+  for (const uint32_t ev : {0x83716C7Cu, 0x83716C6Cu}) {
+    // Only an event the kernel already knows (its signature is in the header).
+    const uint32_t sig = LoadGuest32(base, ev + 8);  // 'REX\0'
+    if (sig != 0x52455800u && sig != 0x00584552u) continue;
+    ctx.r3.u64 = ev;
+    __imp__KeResetEvent(ctx, base);
+    ++cleared;
+  }
+  ctx = saved;
+  REXLOG_INFO("Audio: sound engine starting, {} stale mixer event(s) cleared", cleared);
+  __imp__sub_828E5EC8(ctx, base);
+}
+
 extern "C" void __imp__sub_823964B0(PPCContext& ctx, uint8_t* base);
 REX_EXTERN(sub_823964B0) {
   const uint32_t state = ctx.r3.u32;
@@ -735,6 +769,7 @@ REX_EXTERN(sub_823964B0) {
   StoreGuest32(base, state + 0xC, 0);
   REXLOG_INFO("Dev menu: vehicle created in front of the player, handle {:08X} (hidden one {:08X} {})",
               handle, hidden_handle, hidden ? "destroyed" : "not found");
+  sr2powers::last_spawned.store(handle);
 }
 
 // sub_82396920: marks the session as "cheats used" (called at the end of cheat activation,
@@ -755,6 +790,103 @@ REX_EXTERN(sub_82396920) {
 // reads the pad: through PRESS START and onto CONTINUE (the patched menu's default), so a test
 // run reaches the saved game with nobody at the controller. Unset, this passes straight
 // through to the SDK's input system.
+// Force Push chord (see sr2_powers.h), and the console's test pad injection, applied to the
+// pad state before the game sees it.
+static void PadInjectAndChord(rex::input::X_INPUT_STATE* state, uint32_t& result) {
+  using clock = std::chrono::steady_clock;
+  const long long now_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(clock::now().time_since_epoch()).count();
+  const bool injected = now_ms < sr2powers::pad_inject_until.load(std::memory_order_relaxed);
+  if (injected) {
+    if (result != 0) {
+      std::memset(state, 0, sizeof(*state));
+      result = 0;
+    }
+    state->gamepad.buttons =
+        uint16_t(uint16_t(state->gamepad.buttons) | uint16_t(sr2powers::pad_inject.load()));
+    if (const int lx = sr2powers::pad_inject_lx.load(), ly = sr2powers::pad_inject_ly.load(); lx || ly) {
+      state->gamepad.thumb_lx = int16_t(std::clamp(lx, -32768, 32767));
+      state->gamepad.thumb_ly = int16_t(std::clamp(ly, -32768, 32767));
+    }
+    if (const int rx = sr2powers::pad_inject_rx.load(), ry = sr2powers::pad_inject_ry.load(); rx || ry) {
+      state->gamepad.thumb_rx = int16_t(std::clamp(rx, -32768, 32767));
+      state->gamepad.thumb_ry = int16_t(std::clamp(ry, -32768, 32767));
+    }
+  }
+  if (result != 0) return;
+
+  enum class St { Idle, Held, Fired, Tap };
+  static St st = St::Idle;
+  static bool prev_lb = false, prev_x = false, prev_a = false;
+  static clock::time_point tap_until{};
+  static std::atomic<uint32_t> blocked_logs{0};
+  constexpr uint16_t kLB = 0x0100, kX = 0x4000, kA = 0x1000;
+  uint16_t b = uint16_t(state->gamepad.buttons);
+  const bool lb = (b & kLB) != 0, x = (b & kX) != 0, a = (b & kA) != 0;
+  const bool foot = sr2powers::on_foot.load(std::memory_order_relaxed);
+  // LB + X = Force Push, LB + A = Force Dash. Each power logs why when it is switched off.
+  const bool on = sr2powers::chord_enabled.load(std::memory_order_relaxed) &&
+                  (sr2powers::enabled.load(std::memory_order_relaxed) || sr2dash::enabled.load(std::memory_order_relaxed)) &&
+                  foot && !sr2dev::menu_open.load(std::memory_order_relaxed);
+  switch (st) {
+    case St::Idle:
+      if (lb && !prev_lb) {
+        if (on) {
+          st = St::Held;
+        } else if (blocked_logs.fetch_add(1) < 40) {
+          REXLOG_INFO("Force push chord: LB passed to the game (on foot {}, chord {}, powers {}, menu {})",
+                      foot ? "yes" : "no", sr2powers::chord_enabled.load() ? "on" : "off",
+                      sr2powers::enabled.load() ? "on" : "off",
+                      sr2dev::menu_open.load() ? "open" : "closed");
+        }
+      }
+      break;
+    case St::Held:
+      if (x && !prev_x) {
+        sr2powers::push_request.store(true);
+        REXLOG_INFO("Force push chord: LB + X");
+        st = St::Fired;
+      } else if (a && !prev_a) {
+        sr2dash::request.store(true);
+        REXLOG_INFO("Force chord: LB + A (dash)");
+        st = St::Fired;
+      } else if (!lb) {
+        if (blocked_logs.fetch_add(1) < 40) REXLOG_INFO("Force push chord: LB released without X or A, tap passed to the game");
+        st = St::Tap;
+        tap_until = clock::now() + std::chrono::milliseconds(120);
+      }
+      break;
+    case St::Fired:
+      if (x && !prev_x && lb) {  // more taps of X / A while LB stays held: again
+        sr2powers::push_request.store(true);
+        REXLOG_INFO("Force push chord: LB + X (again)");
+      }
+      if (a && !prev_a && lb) {
+        sr2dash::request.store(true);
+        REXLOG_INFO("Force chord: LB + A (dash, again)");
+      }
+      if (!lb && !x && !a) st = St::Idle;
+      break;
+    case St::Tap:
+      if (clock::now() >= tap_until) st = St::Idle;
+      break;
+  }
+  prev_lb = lb;
+  prev_x = x;
+  prev_a = a;
+  if (st == St::Held) b = uint16_t(b & ~kLB);
+  if (st == St::Fired) b = uint16_t(b & ~(kLB | kX | kA));
+  if (st == St::Tap) b = uint16_t(b | kLB);
+  // The game only acts on a new packet number: give one whenever the buttons it sees differ
+  // from the pad, and once more when they stop differing.
+  static bool was_changed = false;
+  static uint32_t packet = 0x60000000;
+  const bool changed = b != uint16_t(state->gamepad.buttons) || injected;
+  if (changed || was_changed) state->packet_number = packet++;
+  was_changed = changed;
+  state->gamepad.buttons = b;
+}
+
 REX_EXTERN(__imp__XamInputGetState) {
   uint32_t user = ctx.r3.u32, flags = ctx.r4.u32, state_ptr = ctx.r5.u32;
   if ((flags & 0xFF) && (flags & 1 /*XINPUT_FLAG_GAMEPAD*/) == 0) {
@@ -769,6 +901,8 @@ REX_EXTERN(__imp__XamInputGetState) {
   uint32_t result = is->GetState(user, state);
 
   DumpResolvesOnce();
+
+  if (user == 0 && state) PadInjectAndChord(state, result);
 
   // Dev menu: publish the real pad, and keep it away from the game while the menu is open.
   if (user == 0 && state) {

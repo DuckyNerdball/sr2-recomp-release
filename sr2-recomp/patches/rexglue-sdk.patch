@@ -1,3 +1,50 @@
+diff --git a/include/rex/graphics/command_processor.h b/include/rex/graphics/command_processor.h
+index da8e432..c7ba6c6 100644
+--- a/include/rex/graphics/command_processor.h
++++ b/include/rex/graphics/command_processor.h
+@@ -21,6 +21,7 @@
+ #include <unordered_map>
+ #include <vector>
+ 
++#include <rex/graphics/host_overlay.h>
+ #include <rex/graphics/register_file.h>
+ #include <rex/graphics/registers.h>
+ #include <rex/graphics/xenos.h>
+@@ -85,6 +86,8 @@ class CommandProcessor {
+   virtual ~CommandProcessor();
+ 
+   uint32_t counter() const { return counter_; }
++  // SR2: mesh drawn inside the game frame by the backend (host_overlay.h).
++  HostOverlay& host_overlay() { return host_overlay_; }
+   void increment_counter() { counter_++; }
+ 
+   Shader* active_vertex_shader() const { return active_vertex_shader_; }
+@@ -260,6 +263,8 @@ class CommandProcessor {
+   // them instead of dropping the write entirely.
+   std::unordered_map<uint32_t, uint32_t> extended_register_values_;
+ 
++  HostOverlay host_overlay_;
++
+   uint64_t bin_select_ = 0xFFFFFFFFull;
+   uint64_t bin_mask_ = 0xFFFFFFFFull;
+ 
+diff --git a/include/rex/graphics/d3d12/command_processor.h b/include/rex/graphics/d3d12/command_processor.h
+index 96d362b..4088d76 100644
+--- a/include/rex/graphics/d3d12/command_processor.h
++++ b/include/rex/graphics/d3d12/command_processor.h
+@@ -219,6 +219,12 @@ class D3D12CommandProcessor : public CommandProcessor {
+                  IndexBufferInfo* index_buffer_info, bool major_mode_explicit) override;
+   bool IssueCopy() override;
+ 
++  // SR2 host overlay (host_overlay.h, host_overlay_d3d12.cpp): observe the guest draws, draw the
++  // app's mesh into the main pass before its depth copy, close the frame.
++  void Sr2OverlayObserveDraw();
++  void Sr2OverlayBeforeCopy();
++  void Sr2OverlayEndFrame();
++
+  private:
+   static constexpr uint32_t kQueueFrames = 3;
+ 
 diff --git a/include/rex/graphics/d3d12/render_target_cache.h b/include/rex/graphics/d3d12/render_target_cache.h
 index cd7693a..7b42807 100644
 --- a/include/rex/graphics/d3d12/render_target_cache.h
@@ -15,6 +62,409 @@ index cd7693a..7b42807 100644
    bool msaa_2x_supported() const { return msaa_2x_supported_; }
  
    void WriteEdramRawSRVDescriptor(D3D12_CPU_DESCRIPTOR_HANDLE handle);
+diff --git a/src/audio/audio_system.cpp b/src/audio/audio_system.cpp
+index 7a711a8..8df6c4f 100644
+--- a/src/audio/audio_system.cpp
++++ b/src/audio/audio_system.cpp
+@@ -24,6 +24,21 @@
+ #include <rex/thread.h>
+ #include <rex/cvar.h>
+ 
++// SR2 diagnostics, read by the SDL driver's periodic report: per client, how many guest audio
++// callbacks the worker started and finished, and how many frames the game submitted.
++#include <atomic>
++std::atomic<uint64_t> g_sr2_audio_cb_started[8] = {};
++std::atomic<uint64_t> g_sr2_audio_cb_finished[8] = {};
++std::atomic<uint64_t> g_sr2_audio_submits[8] = {};
++// Where the game's audio callback is waiting inside the SDK right now (nullptr = nowhere), and
++// how often the XMA "block while in use" wait ran and gave up.
++std::atomic<const char*> g_sr2_audio_where{nullptr};
++std::atomic<uint64_t> g_sr2_xma_block_calls{0}, g_sr2_xma_block_bailouts{0};
++// XMA decoder: decode passes started / finished (unequal for long = a pass is stuck) and
++// passes cut short because the decoder stopped making progress.
++std::atomic<uint64_t> g_sr2_xma_work_in{0}, g_sr2_xma_work_out{0}, g_sr2_xma_stalls{0};
++std::atomic<uint64_t> g_sr2_xma_lock_in{0}, g_sr2_xma_lock_out{0};
++
+ REXCVAR_DEFINE_INT32(
+     audio_maxqframes, 8, "Audio",
+     "Max buffered audio frames (range 4-64). Lower reduces latency but may cause stuttering.");
+@@ -146,8 +161,10 @@ void AudioSystem::WorkerThreadMain() {
+         }
+         SCOPE_profile_cpu_i("apu", "rex::audio::AudioSystem->client_callback");
+         uint64_t args[] = {client_callback_arg};
++        if (index < 8) g_sr2_audio_cb_started[index].fetch_add(1, std::memory_order_relaxed);
+         function_dispatcher_->Execute(worker_thread_->thread_state(), client_callback, args,
+                                       rex::countof(args));
++        if (index < 8) g_sr2_audio_cb_finished[index].fetch_add(1, std::memory_order_relaxed);
+         if (diag_pump_count < 10) {
+           REXAPU_DEBUG("AudioWorker: callback returned for client {}", index);
+         }
+@@ -252,6 +269,7 @@ X_STATUS AudioSystem::RegisterClient(uint32_t callback, uint32_t callback_arg, s
+   memory::store_and_swap<uint32_t>(memory()->TranslateVirtual(ptr), callback_arg);
+ 
+   clients_[index] = {driver, callback, callback_arg, ptr, true};
++  REXAPU_INFO("audio client {} registered: callback {:08X}, arg {:08X}", index, callback, callback_arg);
+ 
+   if (out_index) {
+     *out_index = index;
+@@ -273,6 +291,7 @@ void AudioSystem::SubmitFrame(size_t index, uint32_t samples_ptr) {
+   auto global_lock = global_critical_region_.Acquire();
+   assert_true(index < kMaximumClientCount);
+   assert_true(clients_[index].driver != NULL);
++  if (index < 8) g_sr2_audio_submits[index].fetch_add(1, std::memory_order_relaxed);
+   (clients_[index].driver)->SubmitFrame(samples_ptr);
+ }
+ 
+@@ -281,6 +300,7 @@ void AudioSystem::UnregisterClient(size_t index) {
+ 
+   auto global_lock = global_critical_region_.Acquire();
+   assert_true(index < kMaximumClientCount);
++  REXAPU_INFO("audio client {} unregistered", index);
+   DestroyDriver(clients_[index].driver);
+   memory()->SystemHeapFree(clients_[index].wrapped_callback_arg);
+   clients_[index] = {nullptr, 0, 0, 0, false};
+diff --git a/src/audio/sdl/sdl_audio_driver.cpp b/src/audio/sdl/sdl_audio_driver.cpp
+index 20a2cd8..4fb0a70 100644
+--- a/src/audio/sdl/sdl_audio_driver.cpp
++++ b/src/audio/sdl/sdl_audio_driver.cpp
+@@ -11,7 +11,12 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <atomic>
++#include <cctype>
++#include <chrono>
++#include <cmath>
+ #include <cstring>
++#include <string>
+ 
+ #include <rex/assert.h>
+ #include <rex/audio/conversion.h>
+@@ -25,6 +30,159 @@
+ #include <SDL3/SDL.h>
+ 
+ REXCVAR_DEFINE_BOOL(audio_mute, false, "Audio", "Mute audio output");
++// SR2: sound goes to the Windows default output unless this names another one.
++REXCVAR_DEFINE_STRING(audio_device, "", "Audio",
++                      "Play through the first output device whose name contains this text "
++                      "(empty = the Windows default output)");
++
++extern std::atomic<uint64_t> g_sr2_audio_cb_started[8];   // src/audio/audio_system.cpp
++extern std::atomic<uint64_t> g_sr2_audio_cb_finished[8];
++extern std::atomic<uint64_t> g_sr2_audio_submits[8];
++extern std::atomic<const char*> g_sr2_audio_where;
++extern std::atomic<uint64_t> g_sr2_xma_block_calls, g_sr2_xma_block_bailouts;
++extern std::atomic<uint64_t> g_sr2_xma_work_in, g_sr2_xma_work_out, g_sr2_xma_stalls;
++extern std::atomic<uint64_t> g_sr2_xma_lock_in, g_sr2_xma_lock_out;
++void Sr2DumpBlocked();  // src/kernel/xboxkrnl/xboxkrnl_threading.cpp
++
++#ifdef _WIN32
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include <windows.h>
++#include <objbase.h>
++#include <mmdeviceapi.h>
++#include <audiopolicy.h>
++#include <endpointvolume.h>
++#pragma comment(lib, "ole32.lib")
++#endif
++
++namespace {
++// SR2: what Windows itself does with our sound: the default output's master volume and mute,
++// and this program's own slider and mute in the Windows volume mixer (Windows remembers
++// those per program). Logged once, a few seconds after sound starts.
++void Sr2LogWindowsVolume() {
++#ifdef _WIN32
++  const HRESULT init = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
++  IMMDeviceEnumerator* en = nullptr;
++  IMMDevice* dev = nullptr;
++  IAudioEndpointVolume* ep = nullptr;
++  IAudioSessionManager* mgr = nullptr;
++  ISimpleAudioVolume* vol = nullptr;
++  float master = -1.0f, app = -1.0f;
++  BOOL master_mute = FALSE, app_mute = FALSE;
++  HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
++                                __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&en));
++  if (SUCCEEDED(hr)) hr = en->GetDefaultAudioEndpoint(eRender, eConsole, &dev);
++  if (SUCCEEDED(hr)) {
++    if (SUCCEEDED(dev->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr,
++                                reinterpret_cast<void**>(&ep)))) {
++      ep->GetMasterVolumeLevelScalar(&master);
++      ep->GetMute(&master_mute);
++    }
++    if (SUCCEEDED(dev->Activate(__uuidof(IAudioSessionManager), CLSCTX_ALL, nullptr,
++                                reinterpret_cast<void**>(&mgr))) &&
++        SUCCEEDED(mgr->GetSimpleAudioVolume(nullptr, FALSE, &vol))) {
++      vol->GetMasterVolume(&app);
++      vol->GetMute(&app_mute);
++    }
++  }
++  REXAPU_INFO("Windows volume (result {:08X}): default output {:.0f}%{}, this program in the "
++              "volume mixer {:.0f}%{} (-100 = could not be read)",
++              static_cast<uint32_t>(hr), master * 100.0f, master_mute ? " MUTED" : "",
++              app * 100.0f, app_mute ? " MUTED" : "");
++  if (app_mute) {
++    REXAPU_WARN("This program is MUTED in the Windows volume mixer, so nothing it plays can be "
++                "heard. Unmute it there (Settings > System > Sound > Volume mixer).");
++  }
++  if (vol) vol->Release();
++  if (mgr) mgr->Release();
++  if (ep) ep->Release();
++  if (dev) dev->Release();
++  if (en) en->Release();
++  if (SUCCEEDED(init)) CoUninitialize();
++#endif
++}
++// SR2: once a minute the log says whether the game is producing sound at all. A "no audio"
++// report with a non-zero level is an output-device or Windows mixer problem; a zero level
++// means the game sent silence.
++std::atomic<uint64_t> sr2_audio_frames{0}, sr2_audio_gaps{0}, sr2_audio_last_ns{0};
++std::atomic<float> sr2_audio_peak{0.0f};
++uint64_t Sr2AudioNow() {
++  return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
++                      std::chrono::steady_clock::now().time_since_epoch())
++                      .count());
++}
++void Sr2AudioReport() {
++  const uint64_t now = Sr2AudioNow();
++  uint64_t last = sr2_audio_last_ns.load(std::memory_order_relaxed);
++  if (!last) {
++    sr2_audio_last_ns.store(now, std::memory_order_relaxed);
++    return;
++  }
++  static std::atomic<bool> volume_logged{false};
++  if (now - last > 3000000000ull && !volume_logged.exchange(true)) Sr2LogWindowsVolume();
++  // The first four reports come 15 s apart so a short test run still shows them.
++  static std::atomic<uint32_t> reports{0};
++  const uint64_t every = reports.load(std::memory_order_relaxed) < 4 ? 15000000000ull : 60000000000ull;
++  if (now - last < every) return;
++  sr2_audio_last_ns.store(now, std::memory_order_relaxed);
++  reports.fetch_add(1, std::memory_order_relaxed);
++  REXAPU_INFO("audio since the last report: {} frames played, {} gaps filled with silence, peak "
++              "level {:.3f} (0 = the game sent silence, 1 = full scale)",
++              sr2_audio_frames.exchange(0), sr2_audio_gaps.exchange(0),
++              sr2_audio_peak.exchange(0.0f));
++  // Totals since launch. A client whose "started" is one ahead of "finished" and no longer
++  // moves is stuck inside the game's audio callback, and that holds up every other client.
++  for (int i = 0; i < 3; ++i) {
++    REXAPU_INFO("audio client {}: callbacks {} started, {} finished; {} frames submitted", i,
++                g_sr2_audio_cb_started[i].load(), g_sr2_audio_cb_finished[i].load(),
++                g_sr2_audio_submits[i].load());
++  }
++  const char* where = g_sr2_audio_where.load();
++  REXAPU_INFO("audio callback is waiting in: {}; XMA block-while-in-use: {} calls, {} gave up",
++              where ? where : "(nothing in the SDK's audio code)", g_sr2_xma_block_calls.load(),
++              g_sr2_xma_block_bailouts.load());
++  REXAPU_INFO("XMA decoder: {} passes started, {} finished, {} cut short (no progress); context "
++              "locks {} started, {} finished",
++              g_sr2_xma_work_in.load(), g_sr2_xma_work_out.load(), g_sr2_xma_stalls.load(),
++              g_sr2_xma_lock_in.load(), g_sr2_xma_lock_out.load());
++  // The game's audio callback has not come back since the last report: list what every
++  // thread is waiting on (twice at most).
++  static uint64_t last_started = ~0ull;
++  static int dumps = 0;
++  const uint64_t started = g_sr2_audio_cb_started[0].load();
++  if (started == last_started && started != g_sr2_audio_cb_finished[0].load() && dumps < 2) {
++    ++dumps;
++    Sr2DumpBlocked();
++  }
++  last_started = started;
++}
++// Lists the output devices in the log and returns the one asked for with --audio_device.
++SDL_AudioDeviceID Sr2PickAudioDevice() {
++  SDL_AudioDeviceID chosen = SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
++  std::string want = REXCVAR_GET(audio_device);
++  for (char& c : want) c = char(std::tolower(static_cast<unsigned char>(c)));
++  int count = 0;
++  SDL_AudioDeviceID* ids = SDL_GetAudioPlaybackDevices(&count);
++  bool found = false;
++  for (int i = 0; ids && i < count; ++i) {
++    const char* raw = SDL_GetAudioDeviceName(ids[i]);
++    const std::string name = raw ? raw : "";
++    REXAPU_INFO("audio output device {}: '{}'", i, name);
++    std::string lower = name;
++    for (char& c : lower) c = char(std::tolower(static_cast<unsigned char>(c)));
++    if (!want.empty() && !found && lower.find(want) != std::string::npos) {
++      chosen = ids[i];
++      found = true;
++    }
++  }
++  if (ids) SDL_free(ids);
++  if (!want.empty() && !found) {
++    REXAPU_WARN("audio_device '{}' matches no output device; using the Windows default", want);
++  }
++  return chosen;
++}
++}  // namespace
+ 
+ namespace rex::audio::sdl {
+ 
+@@ -48,6 +206,7 @@ bool SDLAudioDriver::Initialize() {
+     return false;
+   }
+   sdl_initialized_ = true;
++  const SDL_AudioDeviceID sr2_open_id = Sr2PickAudioDevice();
+ 
+   SDL_AudioSpec desired_spec = {};
+   SDL_AudioSpec obtained_spec = {};
+@@ -55,8 +214,7 @@ bool SDLAudioDriver::Initialize() {
+   desired_spec.format = SDL_AUDIO_F32LE;
+   desired_spec.channels = frame_channels_;
+   sdl_device_channels_ = frame_channels_;
+-  sdl_stream_ = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &desired_spec,
+-                                          SDLCallback, this);
++  sdl_stream_ = SDL_OpenAudioDeviceStream(sr2_open_id, &desired_spec, SDLCallback, this);
+   if (!sdl_stream_) {
+     REXAPU_ERROR("SDL_OpenAudioDeviceStream() failed: {}", SDL_GetError());
+     return false;
+@@ -80,8 +238,7 @@ bool SDLAudioDriver::Initialize() {
+     sdl_stream_ = nullptr;
+     desired_spec.channels = 2;
+     sdl_device_channels_ = 2;
+-    sdl_stream_ = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &desired_spec,
+-                                            SDLCallback, this);
++    sdl_stream_ = SDL_OpenAudioDeviceStream(sr2_open_id, &desired_spec, SDLCallback, this);
+     if (!sdl_stream_) {
+       REXAPU_ERROR("SDL_OpenAudioDeviceStream() stereo fallback failed: {}", SDL_GetError());
+       return false;
+@@ -187,6 +344,7 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
+         sdl_callback_count++;
+       }
+       std::memset(data, 0, len);
++      sr2_audio_gaps.fetch_add(1, std::memory_order_relaxed);
+       if (!SDL_PutAudioStreamData(stream, data, len)) {
+         REXAPU_ERROR("SDL_PutAudioStreamData() failed while filling silence: {}", SDL_GetError());
+         break;
+@@ -212,6 +370,12 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
+             break;
+         }
+       }
++      {
++        float peak = sr2_audio_peak.load(std::memory_order_relaxed);
++        for (int i = 0; i < sample_count; ++i) peak = std::max(peak, std::fabs(data[i]));
++        sr2_audio_peak.store(peak, std::memory_order_relaxed);
++        sr2_audio_frames.fetch_add(1, std::memory_order_relaxed);
++      }
+       if (!SDL_PutAudioStreamData(stream, data, len)) {
+         REXAPU_ERROR("SDL_PutAudioStreamData() failed: {}", SDL_GetError());
+         driver->frames_unused_.push(buffer);
+@@ -225,6 +389,7 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
+     }
+   }
+   SDL_stack_free(data);
++  Sr2AudioReport();
+ }
+ 
+ }  // namespace rex::audio::sdl
+diff --git a/src/audio/xma_context.cpp b/src/audio/xma_context.cpp
+index 11b83be..75d5ec8 100644
+--- a/src/audio/xma_context.cpp
++++ b/src/audio/xma_context.cpp
+@@ -36,6 +36,9 @@ extern "C" {
+ // Credits for most of this code goes to:
+ // https://github.com/koolkdev/libertyv/blob/master/libav_wrapper/xma2dec.c
+ 
++#include <atomic>
++extern std::atomic<uint64_t> g_sr2_xma_work_in, g_sr2_xma_work_out, g_sr2_xma_stalls;  // audio_system.cpp
++
+ namespace rex::audio {
+ 
+ using stream::BitStream;
+@@ -99,6 +102,10 @@ bool XmaContext::Work() {
+ 
+   std::lock_guard<std::mutex> lock(lock_);
+   set_is_enabled(false);
++  struct Sr2WorkCount {
++    Sr2WorkCount() { g_sr2_xma_work_in.fetch_add(1, std::memory_order_relaxed); }
++    ~Sr2WorkCount() { g_sr2_xma_work_out.fetch_add(1, std::memory_order_relaxed); }
++  } sr2_work_count;
+ 
+   auto context_ptr = memory()->TranslateVirtual(guest_ptr());
+   XMA_CONTEXT_DATA data(context_ptr);
+@@ -132,13 +139,39 @@ bool XmaContext::Work() {
+     return true;
+   }
+ 
++  // SR2: this loop used to run until the output filled or the input ran out. When Decode()
++  // returns early without using input or producing output, neither happens and the loop
++  // never ends, with the context lock held; the game's mixer then waits on it for ever and
++  // all sound stops. Leave after a few passes that change nothing.
++  int sr2_idle_passes = 0;
+   while (remaining_subframe_blocks_in_output_buffer_ >= minimum_subframe_decode_count) {
++    const uint32_t before_read = data.input_buffer_read_offset;
++    const uint32_t before_buf = data.current_buffer;
++    const int32_t before_blocks = remaining_subframe_blocks_in_output_buffer_;
++    const uint8_t before_sub = current_frame_remaining_subframes_;
++    const uint32_t before_valid = (data.input_buffer_0_valid << 1) | data.input_buffer_1_valid;
++
+     Decode(&data);
+     Consume(&output_rb, &data);
+ 
+     if (!data.IsAnyInputBufferValid() || data.error_status == 4) {
+       break;
+     }
++    const uint32_t after_valid = (data.input_buffer_0_valid << 1) | data.input_buffer_1_valid;
++    if (before_read == data.input_buffer_read_offset && before_buf == data.current_buffer &&
++        before_blocks == remaining_subframe_blocks_in_output_buffer_ &&
++        before_sub == current_frame_remaining_subframes_ && before_valid == after_valid) {
++      if (++sr2_idle_passes >= 4) {
++        if (g_sr2_xma_stalls.fetch_add(1, std::memory_order_relaxed) < 5) {
++          REXAPU_WARN("XmaContext {}: decoder made no progress (read offset {}, buffer {}, "
++                      "valid {}, free blocks {}); leaving the decode loop",
++                      id(), before_read, before_buf, before_valid, before_blocks);
++        }
++        break;
++      }
++    } else {
++      sr2_idle_passes = 0;
++    }
+   }
+ 
+   data.output_buffer_write_offset = output_rb.write_offset() / kOutputBytesPerBlock;
+diff --git a/src/audio/xma_decoder.cpp b/src/audio/xma_decoder.cpp
+index a0a178d..064bcdc 100644
+--- a/src/audio/xma_decoder.cpp
++++ b/src/audio/xma_decoder.cpp
+@@ -26,6 +26,10 @@ extern "C" {
+ #include "libavutil/log.h"
+ }  // extern "C"
+ 
++#include <atomic>
++extern std::atomic<const char*> g_sr2_audio_where;  // src/audio/audio_system.cpp
++extern std::atomic<uint64_t> g_sr2_xma_lock_in, g_sr2_xma_lock_out;
++
+ REXCVAR_DEFINE_BOOL(ffmpeg_verbose, false, "Audio", "Verbose FFmpeg output (debug and above)");
+ 
+ // As with normal Microsoft, there are like twelve different ways to access
+@@ -315,11 +319,15 @@ void XmaDecoder::WriteRegister(uint32_t addr, uint32_t value) {
+         uint32_t context_id = base_context_id + i;
+         auto& context = contexts_[context_id];
+         context.Disable();
++        g_sr2_audio_where.store("XMA context lock (register write), waiting for a decode to finish");
+         // [XMA fix] Added Block(false) after Disable(). Without this, the game
+         // could call XMADisableContext and start modifying the context struct
+         // while a decode was still in progress on the worker thread. Block()
+         // waits for the context mutex to be free (poll=false means wait, not spin).
++        g_sr2_xma_lock_in.fetch_add(1, std::memory_order_relaxed);
+         context.Block(false);
++        g_sr2_xma_lock_out.fetch_add(1, std::memory_order_relaxed);
++        g_sr2_audio_where.store(nullptr);
+       }
+     }
+     // Signal the decoder thread to start processing.
+diff --git a/src/graphics/CMakeLists.txt b/src/graphics/CMakeLists.txt
+index da7ae1a..335a9d3 100644
+--- a/src/graphics/CMakeLists.txt
++++ b/src/graphics/CMakeLists.txt
+@@ -75,6 +75,7 @@ if(REXGLUE_USE_D3D12)
+     set(REXGPU_XENOS_D3D12_SOURCES
+         d3d12/graphics_system.cpp
+         d3d12/command_processor.cpp
++        d3d12/host_overlay_d3d12.cpp
+         d3d12/primitive_processor.cpp
+         d3d12/render_target_cache.cpp
+         d3d12/shader.cpp
 diff --git a/src/graphics/command_processor.cpp b/src/graphics/command_processor.cpp
 index d39c4e0..843dde7 100644
 --- a/src/graphics/command_processor.cpp
@@ -78,7 +528,7 @@ index d39c4e0..843dde7 100644
          if (!worker_running_) {
            // Short-circuited exit.
 diff --git a/src/graphics/d3d12/command_processor.cpp b/src/graphics/d3d12/command_processor.cpp
-index 19874a5..7c1715b 100644
+index 19874a5..b9f6021 100644
 --- a/src/graphics/d3d12/command_processor.cpp
 +++ b/src/graphics/d3d12/command_processor.cpp
 @@ -10,6 +10,10 @@
@@ -102,7 +552,7 @@ index 19874a5..7c1715b 100644
  namespace rex::graphics::d3d12 {
  
  // Generated with `xb buildshaders`.
-@@ -1891,9 +1898,223 @@ void D3D12CommandProcessor::OnGammaRampPWLValueWritten() {
+@@ -1891,9 +1898,235 @@ void D3D12CommandProcessor::OnGammaRampPWLValueWritten() {
    gamma_ramp_pwl_up_to_date_ = false;
  }
  
@@ -287,6 +737,15 @@ index 19874a5..7c1715b 100644
 +std::string sr2_trace_key;
 +uint32_t sr2_trace_run = 0;
 +uint64_t sr2_trace_ps = 0;
++std::string sr2_trace_vs;  // SR2_TRACE: vertex shader hash + c0-c15 of a run's first draw
++int Sr2TraceSecs() {
++  static const int secs = [] {
++    const char* v = std::getenv("SR2_TRACE_SECS");
++    const int n = v ? std::atoi(v) : 0;
++    return n > 0 ? n : 45;
++  }();
++  return secs;
++}
 +bool Sr2TraceEnabled() {
 +  static const bool on = [] {
 +    const char* v = std::getenv("SR2_TRACE");
@@ -297,9 +756,11 @@ index 19874a5..7c1715b 100644
 +void Sr2TraceFlush() {
 +  if (sr2_trace_run) {
 +    REXGPU_INFO("SR2T x{} {} ps0={:016X}", sr2_trace_run, sr2_trace_key, sr2_trace_ps);
++    if (!sr2_trace_vs.empty()) REXGPU_INFO("SR2T   {}", sr2_trace_vs);
 +  }
 +  sr2_trace_run = 0;
 +  sr2_trace_key.clear();
++  sr2_trace_vs.clear();
 +}
 +}  // namespace
 +
@@ -308,6 +769,7 @@ index 19874a5..7c1715b 100644
    SCOPE_profile_cpu_f("gpu");
 +  Sr2ProfReport();
 +  Sr2CubeEndFrame();
++  Sr2OverlayEndFrame();
 +  Sr2ProfScope sr2_prof_scope(sr2_prof_swap);
 +  if (Sr2TraceEnabled() && sr2_trace_state < 2) {
 +    if (!sr2_trace_t0_set) {
@@ -318,7 +780,7 @@ index 19874a5..7c1715b 100644
 +      Sr2TraceFlush();
 +      REXGPU_INFO("SR2T END frame ({}x{} front buffer)", frontbuffer_width, frontbuffer_height);
 +      sr2_trace_state = 2;
-+    } else if (std::chrono::steady_clock::now() - sr2_trace_t0 > std::chrono::seconds(45)) {
++    } else if (std::chrono::steady_clock::now() - sr2_trace_t0 > std::chrono::seconds(Sr2TraceSecs())) {
 +      REXGPU_INFO("SR2T BEGIN frame");
 +      sr2_trace_state = 1;
 +    }
@@ -326,7 +788,7 @@ index 19874a5..7c1715b 100644
    vertex_buffers_in_sync_[0] = 0;
    vertex_buffers_in_sync_[1] = 0;
  
-@@ -2275,6 +2496,24 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
+@@ -2275,6 +2508,24 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
    SCOPE_profile_cpu_f("gpu");
  #endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES
  
@@ -351,7 +813,15 @@ index 19874a5..7c1715b 100644
    ID3D12Device* device = GetD3D12Provider().GetDevice();
    const RegisterFile& regs = *register_file_;
  
-@@ -2331,6 +2570,7 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
+@@ -2292,6 +2543,7 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
+     // Always need a vertex shader.
+     return false;
+   }
++  Sr2OverlayObserveDraw();
+   pipeline_cache_->AnalyzeShaderUcode(*vertex_shader);
+   bool memexport_used_vertex = vertex_shader->memexport_eM_written() != 0;
+ 
+@@ -2331,6 +2583,7 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
      return false;
    }
  
@@ -359,7 +829,7 @@ index 19874a5..7c1715b 100644
    // Process primitives.
    PrimitiveProcessor::ProcessingResult primitive_processing_result;
    if (!primitive_processor_->Process(primitive_processing_result)) {
-@@ -2342,7 +2582,109 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
+@@ -2342,7 +2595,109 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
    }
  
    reg::RB_DEPTHCONTROL normalized_depth_control = draw_util::GetNormalizedDepthControl(regs);
@@ -469,7 +939,7 @@ index 19874a5..7c1715b 100644
    // Shader modifications.
    uint32_t ps_param_gen_pos = UINT32_MAX;
    uint32_t interpolator_mask =
-@@ -2360,6 +2702,7 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
+@@ -2360,6 +2715,7 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
                  *pixel_shader, interpolator_mask, ps_param_gen_pos, normalized_depth_control)
            : DxbcShaderTranslator::Modification(0);
  
@@ -477,7 +947,7 @@ index 19874a5..7c1715b 100644
    // Set up the render targets - this may perform dispatches and draws.
    uint32_t normalized_color_mask =
        pixel_shader ? draw_util::GetNormalizedColorMask(regs, pixel_shader->writes_color_targets())
-@@ -2369,6 +2712,7 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
+@@ -2369,6 +2725,7 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
      return false;
    }
  
@@ -485,7 +955,7 @@ index 19874a5..7c1715b 100644
    // Create the pipeline (for this, need the actually used render target formats
    // from the render target cache), translating the shaders - doing this now to
    // obtain the used textures.
-@@ -2390,6 +2734,27 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
+@@ -2390,6 +2747,39 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
    } else {
      bound_depth_and_color_render_target_bits = 0;
    }
@@ -507,13 +977,25 @@ index 19874a5..7c1715b 100644
 +      Sr2TraceFlush();
 +      sr2_trace_key = sr2_k;
 +      sr2_trace_ps = pixel_shader ? pixel_shader->ucode_data_hash() : 0;
++      std::string vs = fmt::format("vs={:016X} vp={:08X},{:08X},{:08X},{:08X},{:08X},{:08X} c:",
++                                   vertex_shader->ucode_data_hash(), regs[XE_GPU_REG_PA_CL_VPORT_XSCALE],
++                                   regs[XE_GPU_REG_PA_CL_VPORT_XOFFSET], regs[XE_GPU_REG_PA_CL_VPORT_YSCALE],
++                                   regs[XE_GPU_REG_PA_CL_VPORT_YOFFSET], regs[XE_GPU_REG_PA_CL_VPORT_ZSCALE],
++                                   regs[XE_GPU_REG_PA_CL_VPORT_ZOFFSET]);
++      for (uint32_t i = 0; i < 64; ++i) {
++        float f;
++        const uint32_t u = regs[XE_GPU_REG_SHADER_CONSTANT_000_X + i];
++        std::memcpy(&f, &u, 4);
++        vs += fmt::format(" {:.6g}", f);
++      }
++      sr2_trace_vs = std::move(vs);
 +    }
 +    ++sr2_trace_run;
 +  }
    void* pipeline_handle;
    ID3D12RootSignature* root_signature;
    if (!pipeline_cache_->ConfigurePipeline(
-@@ -2403,12 +2768,14 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
+@@ -2403,12 +2793,14 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
      return true;
    }
  
@@ -528,7 +1010,7 @@ index 19874a5..7c1715b 100644
    // Bind the pipeline after configuring it and doing everything that may bind
    // other pipelines.
    if (current_guest_pipeline_ != pipeline_handle) {
-@@ -2469,10 +2836,12 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
+@@ -2469,10 +2861,12 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
                               primitive_processing_result.host_shader_index_endian, viewport_info,
                               used_texture_mask, normalized_depth_control, normalized_color_mask);
  
@@ -541,7 +1023,7 @@ index 19874a5..7c1715b 100644
    // Must not call anything that can change the descriptor heap from now on!
  
    // Ensure vertex buffers are resident.
-@@ -2484,7 +2853,9 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
+@@ -2484,7 +2878,9 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
        vfetch_bits_remaining &= ~(uint32_t(1) << j);
        uint32_t vfetch_index = i * 32 + j;
        uint64_t vfetch_bit = uint64_t(1) << (vfetch_index & 63);
@@ -551,7 +1033,7 @@ index 19874a5..7c1715b 100644
          continue;
        }
        xenos::xe_gpu_vertex_fetch_t vfetch_constant = regs.GetVertexFetch(vfetch_index);
-@@ -2509,8 +2880,10 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
+@@ -2509,8 +2905,10 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
        VertexBufferState& state = vertex_buffer_states_[vfetch_index];
        if (state.address == vfetch_constant.address && state.size == vfetch_constant.size) {
          vertex_buffers_in_sync_[vfetch_index >> 6] |= vfetch_bit;
@@ -562,7 +1044,7 @@ index 19874a5..7c1715b 100644
        if (!shared_memory_->RequestRange(vfetch_constant.address << 2, vfetch_constant.size << 2)) {
          REXGPU_ERROR(
              "Failed to request vertex buffer at 0x{:08X} (size {}) in the "
-@@ -2617,6 +2990,14 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
+@@ -2617,6 +3015,14 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
    SetPrimitiveTopology(primitive_topology);
    // Must not call anything that may change the primitive topology from now on!
  
@@ -577,7 +1059,7 @@ index 19874a5..7c1715b 100644
    // Draw.
    if (primitive_processing_result.index_buffer_type ==
        PrimitiveProcessor::ProcessedIndexBufferType::kNone) {
-@@ -2727,6 +3108,7 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
+@@ -2727,6 +3133,7 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
      }
    }
  
@@ -585,7 +1067,7 @@ index 19874a5..7c1715b 100644
    return true;
  }
  
-@@ -2871,9 +3253,35 @@ bool D3D12CommandProcessor::IssueDraw_MemexportReadbackFastPath(uint32_t total_s
+@@ -2871,12 +3278,39 @@ bool D3D12CommandProcessor::IssueDraw_MemexportReadbackFastPath(uint32_t total_s
  }
  
  bool D3D12CommandProcessor::IssueCopy() {
@@ -621,7 +1103,11 @@ index 19874a5..7c1715b 100644
    if (!BeginSubmission(true)) {
      return false;
    }
-@@ -3597,6 +4005,42 @@ void D3D12CommandProcessor::UpdateSystemConstantValues(
++  Sr2OverlayBeforeCopy();
+   ReadbackResolveMode readback_mode = GetReadbackResolveMode(REXCVAR_GET(d3d12_readback_resolve));
+   if (readback_mode == ReadbackResolveMode::kDisabled) {
+     uint32_t written_address, written_length;
+@@ -3597,6 +4031,42 @@ void D3D12CommandProcessor::UpdateSystemConstantValues(
    auto pa_su_sc_mode_cntl = regs.Get<reg::PA_SU_SC_MODE_CNTL>();
    auto rb_alpha_ref = regs.Get<float>(XE_GPU_REG_RB_ALPHA_REF);
    auto rb_colorcontrol = regs.Get<reg::RB_COLORCONTROL>();
@@ -1013,3 +1499,777 @@ index a5e9088..7475160 100644
        if (!active_playlist_) {
          return X_E_FAIL;
        }
+diff --git a/src/kernel/xboxkrnl/xboxkrnl_audio_xma.cpp b/src/kernel/xboxkrnl/xboxkrnl_audio_xma.cpp
+index a84b5f5..f363fde 100644
+--- a/src/kernel/xboxkrnl/xboxkrnl_audio_xma.cpp
++++ b/src/kernel/xboxkrnl/xboxkrnl_audio_xma.cpp
+@@ -12,8 +12,14 @@
+ // Disable warnings about unused parameters for kernel functions
+ #pragma GCC diagnostic ignored "-Wunused-parameter"
+ 
++#include <atomic>
++#include <cstdlib>
+ #include <cstring>
+ 
++// SR2: see src/audio/audio_system.cpp.
++extern std::atomic<const char*> g_sr2_audio_where;
++extern std::atomic<uint64_t> g_sr2_xma_block_calls, g_sr2_xma_block_bailouts;
++
+ #include <rex/assert.h>
+ #include <rex/audio/audio_system.h>
+ #include <rex/audio/xma/decoder.h>
+@@ -330,15 +336,28 @@ u32 XMAEnableContext_entry(mapped_void context_ptr) {
+ u32 XMADisableContext_entry(mapped_void context_ptr, u32 wait) {
+   X_HRESULT result = X_E_SUCCESS;
+   StoreXmaContextIndexedRegister(REX_KERNEL_STATE(), 0x1A40, context_ptr.guest_address());
++  g_sr2_audio_where.store("XMADisableContext, waiting for the context");
+   if (!static_cast<audio::AudioSystem*>(REX_KERNEL_STATE()->emulator()->audio_system())
+            ->xma_decoder()
+            ->BlockOnContext(context_ptr.guest_address(), !wait)) {
+     result = X_E_FALSE;
+   }
++  g_sr2_audio_where.store(nullptr);
+   return result;
+ }
+ 
+ u32 XMABlockWhileInUse_entry(mapped_void context_ptr) {
++  // SR2: this used to wait for ever for the decoder to use up the context's input. If the
++  // decoder is not going to (context not enabled, output full), the game's one audio callback
++  // never returns and the whole game goes silent. Give up after SR2_XMA_BLOCK_MS milliseconds
++  // (default 50; 0 = wait for ever as before).
++  static const int limit_ms = [] {
++    const char* v = std::getenv("SR2_XMA_BLOCK_MS");
++    return v && v[0] ? std::atoi(v) : 50;
++  }();
++  g_sr2_audio_where.store("XMABlockWhileInUse, waiting for the decoder to use up its input");
++  g_sr2_xma_block_calls.fetch_add(1, std::memory_order_relaxed);
++  int waited = 0;
+   do {
+     XMA_CONTEXT_DATA context(context_ptr);
+     if (!context.input_buffer_0_valid && !context.input_buffer_1_valid) {
+@@ -347,8 +366,19 @@ u32 XMABlockWhileInUse_entry(mapped_void context_ptr) {
+     if (!context.work_buffer_ptr) {
+       break;
+     }
++    if (limit_ms > 0 && waited >= limit_ms) {
++      if (g_sr2_xma_block_bailouts.fetch_add(1, std::memory_order_relaxed) < 5) {
++        REXKRNL_WARN("XMABlockWhileInUse gave up after {} ms: context {:08X}, input valid {}/{}, "
++                     "output valid {}",
++                     waited, context_ptr.guest_address(), uint32_t(context.input_buffer_0_valid),
++                     uint32_t(context.input_buffer_1_valid), uint32_t(context.output_buffer_valid));
++      }
++      break;
++    }
+     rex::thread::Sleep(std::chrono::milliseconds(1));
++    ++waited;
+   } while (true);
++  g_sr2_audio_where.store(nullptr);
+   return 0;
+ }
+ 
+diff --git a/src/kernel/xboxkrnl/xboxkrnl_threading.cpp b/src/kernel/xboxkrnl/xboxkrnl_threading.cpp
+index 57fd161..7b430ec 100644
+--- a/src/kernel/xboxkrnl/xboxkrnl_threading.cpp
++++ b/src/kernel/xboxkrnl/xboxkrnl_threading.cpp
+@@ -14,6 +14,7 @@
+ 
+ #include <algorithm>
+ #include <atomic>
++#include <thread>
+ #include <chrono>
+ #include <memory>
+ #include <vector>
+@@ -817,8 +818,119 @@ u32 NtCancelTimer_entry(u32 timer_handle, mapped_u32 current_state_ptr) {
+   return result;
+ }
+ 
++}  // namespace rex::kernel::xboxkrnl
++
++// SR2: a table of what every guest thread is blocked on right now, so a hang can be read
++// from the log: Sr2DumpBlocked() lists each thread that has been waiting for over 2 s with
++// the object it waits on and the guest return address of the call.
++namespace {
++struct Sr2Blocked {
++  std::atomic<const char*> what{nullptr};
++  std::atomic<uint32_t> obj{0}, lr{0}, tid{0}, start{0}, pcr{0}, kthread{0};
++  std::atomic<uint64_t> since{0};
++  std::atomic<rex::runtime::ThreadState*> ts{nullptr};
++  std::atomic<bool> dead{false};
++};
++Sr2Blocked sr2_blocked[512];
++std::atomic<int> sr2_blocked_next{0};
++uint64_t Sr2NowMs() {
++  return uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
++                      std::chrono::steady_clock::now().time_since_epoch())
++                      .count());
++}
++Sr2Blocked* Sr2Slot() {
++  struct Owner {
++    Sr2Blocked* slot = nullptr;
++    ~Owner() {
++      if (slot) {
++        slot->ts.store(nullptr);
++        slot->dead.store(true);
++      }
++    }
++  };
++  thread_local Owner owner;
++  if (!owner.slot) {
++    const int i = sr2_blocked_next.fetch_add(1);
++    owner.slot = &sr2_blocked[i < 511 ? i : 511];
++  }
++  return owner.slot;
++}
++struct Sr2BlockScope {
++  Sr2Blocked* s;
++  Sr2BlockScope(const char* what, uint32_t obj) : s(Sr2Slot()) {
++    auto* t = rex::system::XThread::GetCurrentThread();
++    auto* ts = rex::runtime::ThreadState::Get();
++    s->obj.store(obj);
++    s->ts.store(ts);
++    s->lr.store(ts ? uint32_t(ts->context()->lr) : 0);
++    if (t) {
++      s->tid.store(t->thread_id());
++      s->start.store(t->creation_params()->start_address);
++      s->pcr.store(t->pcr_ptr());
++      s->kthread.store(t->guest_object());
++    }
++    s->since.store(Sr2NowMs());
++    s->what.store(what);
++  }
++  ~Sr2BlockScope() { s->what.store(nullptr); }
++};
++uint32_t Sr2Guest(const void* host) {
++  return host ? REX_KERNEL_MEMORY()->HostToGuestVirtual(host) : 0;
++}
++}  // namespace
++void Sr2DumpBlocked() {
++  const uint64_t now = Sr2NowMs();
++  const int n = std::min(sr2_blocked_next.load(), 512);
++  REXKRNL_WARN("SR2 blocked threads (waiting over 2 s), {} threads seen:", n);
++  for (int i = 0; i < n; ++i) {
++    auto& b = sr2_blocked[i];
++    const char* what = b.what.load();
++    const uint64_t ms = now - b.since.load();
++    if (b.dead.load()) {
++      REXKRNL_WARN("  thread id {} start {:08X} pcr {:08X} kthread {:08X}: EXITED (last wait "
++                   "{:.1f} s ago, called from {:08X})",
++                   b.tid.load(), b.start.load(), b.pcr.load(), b.kthread.load(),
++                   double(ms) / 1000.0, b.lr.load());
++      continue;
++    }
++    if (!what || ms < 2000) {
++      // Not waiting: sample where it is running (the guest return address of its last call).
++      uint32_t lrs[6] = {};
++      uint32_t sp = 0;
++      for (int k = 0; k < 6; ++k) {
++        if (auto* ts = b.ts.load()) {
++          lrs[k] = uint32_t(ts->context()->lr);
++          sp = uint32_t(ts->context()->r1.u64);
++        }
++        std::this_thread::sleep_for(std::chrono::milliseconds(3));
++      }
++      REXKRNL_WARN("  thread id {} start {:08X} pcr {:08X} kthread {:08X}: RUNNING (last wait "
++                   "{:.1f} s ago); return addresses sampled {:08X} {:08X} {:08X} {:08X} {:08X} "
++                   "{:08X}, stack {:08X}",
++                   b.tid.load(), b.start.load(), b.pcr.load(), b.kthread.load(),
++                   double(ms) / 1000.0, lrs[0], lrs[1], lrs[2], lrs[3], lrs[4], lrs[5], sp);
++      continue;
++    }
++    REXKRNL_WARN("  thread id {} start {:08X} pcr {:08X} kthread {:08X}: {} on {:08X}, called "
++                 "from {:08X}, for {:.1f} s",
++                 b.tid.load(), b.start.load(), b.pcr.load(), b.kthread.load(), what, b.obj.load(),
++                 b.lr.load(), double(ms) / 1000.0);
++  }
++  // The sound engine's two locks: its spin lock (owner = a thread's pcr) and its critical
++  // section (owner = a thread's kthread).
++  auto* mem = REX_KERNEL_MEMORY();
++  auto rd = [&](uint32_t a) { return uint32_t(*mem->TranslateVirtual<rex::be<uint32_t>*>(a)); };
++  REXKRNL_WARN("  sound spin lock 8433BA88: raw {:08X}, depth {}, owner pcr {:08X}; sound "
++               "critical section 82BD76D0: lock count {:08X}, recursion {}, owner kthread {:08X}",
++               rd(0x8433BA88), rd(0x8433BA8C), rd(0x8433BA90), rd(0x82BD76D0 + 0x10),
++               rd(0x82BD76D0 + 0x14), rd(0x82BD76D0 + 0x18));
++}
++namespace rex::kernel::xboxkrnl {
++
+ uint32_t xeKeWaitForSingleObject(void* object_ptr, uint32_t wait_reason, uint32_t processor_mode,
+                                  uint32_t alertable, uint64_t* timeout_ptr) {
++  Sr2BlockScope sr2_scope(wait_reason == 8 ? "critical section" : "KeWaitForSingleObject",
++                          Sr2Guest(object_ptr));
+   auto object = XObject::GetNativeObject<XObject>(REX_KERNEL_STATE(), object_ptr);
+ 
+   if (!object) {
+@@ -856,6 +968,7 @@ u32 NtWaitForSingleObjectEx_entry(u32 object_handle, u32 wait_mode, u32 alertabl
+ 
+   auto object = REX_KERNEL_OBJECTS()->LookupObject<XObject>(object_handle);
+   if (object) {
++    Sr2BlockScope sr2_scope("NtWaitForSingleObjectEx (handle)", object_handle);
+     uint64_t timeout = timeout_ptr ? static_cast<uint64_t>(*timeout_ptr) : 0u;
+     result = object->Wait(3, wait_mode, alertable, timeout_ptr ? &timeout : nullptr);
+     if (alertable && result == X_STATUS_USER_APC) {
+@@ -885,6 +998,7 @@ u32 KeWaitForMultipleObjects_entry(u32 count, mapped_u32 objects_ptr, u32 wait_t
+   }
+ 
+   uint64_t timeout = timeout_ptr ? static_cast<uint64_t>(*timeout_ptr) : 0u;
++  Sr2BlockScope sr2_scope("KeWaitForMultipleObjects (first object)", count ? uint32_t(objects_ptr[0]) : 0);
+   X_STATUS result = XObject::WaitMultiple(
+       uint32_t(objects.size()), reinterpret_cast<XObject**>(objects.data()), wait_type, wait_reason,
+       processor_mode, alertable, timeout_ptr ? &timeout : nullptr);
+@@ -909,6 +1023,7 @@ uint32_t xeNtWaitForMultipleObjectsEx(uint32_t count, rex::be<uint32_t>* handles
+     objects.push_back(std::move(object));
+   }
+ 
++  Sr2BlockScope sr2_scope("NtWaitForMultipleObjectsEx (first handle)", count ? uint32_t(handles[0]) : 0);
+   auto result = XObject::WaitMultiple(count, reinterpret_cast<XObject**>(objects.data()), wait_type,
+                                       6, wait_mode, alertable, timeout_ptr);
+   if (alertable && result == X_STATUS_USER_APC) {
+@@ -969,8 +1084,11 @@ uint32_t xeKeKfAcquireSpinLock(PPCContext* ctx, X_KSPINLOCK* lock, bool change_i
+   uint32_t pcr_addr = static_cast<uint32_t>(ctx->r13.u64);
+   const uint32_t self = rex::byte_swap(pcr_addr);
+   assert_true(lock->prcb_of_owner.value != self);  // self-deadlock detection
+-  while (!rex::thread::atomic_cas(0u, self, &lock->prcb_of_owner.value)) {
+-    rex::thread::MaybeYield();
++  if (!rex::thread::atomic_cas(0u, self, &lock->prcb_of_owner.value)) {
++    Sr2BlockScope sr2_scope("spin lock", Sr2Guest(lock));
++    while (!rex::thread::atomic_cas(0u, self, &lock->prcb_of_owner.value)) {
++      rex::thread::MaybeYield();
++    }
+   }
+   return old_irql;
+ }
+diff --git a/include/rex/graphics/host_overlay.h b/include/rex/graphics/host_overlay.h
+new file mode 100644
+index 0000000..65f4ed0
+--- /dev/null
++++ b/include/rex/graphics/host_overlay.h
+@@ -0,0 +1,79 @@
++// SR2 (Starkiller MVP, Track B): a mesh the app hands to the GPU backend, drawn inside the game's
++// frame into the game's own color and depth targets, after the opaque world pass.
++//
++// The app sets the mesh once and the model's world matrix every frame. The backend finds the frame's
++// view-projection in the game's own vertex constants (rows c4..c7 of a world-space draw whose implied
++// camera matches cam_pos / cam_forward), so the overlay and the world use the same matrix. Any thread
++// may call the setters; the GPU command thread reads.
++#pragma once
++
++#include <cstdint>
++#include <memory>
++#include <mutex>
++#include <vector>
++
++namespace rex::graphics {
++
++struct HostOverlayMesh {
++  // Triangle list, 6 floats per vertex: position xyz, normal xyz (model space, metres).
++  std::vector<float> vertices;
++  // One colour per triangle, RGBA 0..1 (3 vertices share it).
++  std::vector<float> triangle_colors;
++};
++
++struct HostOverlayFrame {
++  bool enabled = false;
++  // Model -> world, rows: right, up, forward, translation (row-vector convention: p_world = p_model * M).
++  float world[4][4] = {};
++  // The game camera this frame (to recognise the game's view-projection among the draws' constants).
++  float cam_pos[3] = {};
++  float cam_forward[3] = {};
++  // Direction the light travels (world), and ambient 0..1.
++  float light_dir[3] = {0.3f, -1.0f, 0.2f};
++  float ambient = 0.45f;
++  uint32_t frame = 0;
++};
++
++class HostOverlay {
++ public:
++  void SetMesh(std::shared_ptr<const HostOverlayMesh> mesh) {
++    std::lock_guard lk(mu_);
++    mesh_ = std::move(mesh);
++    ++mesh_version_;
++  }
++  void SetFrame(const HostOverlayFrame& frame) {
++    std::lock_guard lk(mu_);
++    frame_ = frame;
++  }
++  void Get(std::shared_ptr<const HostOverlayMesh>& mesh, uint64_t& mesh_version, HostOverlayFrame& frame) const {
++    std::lock_guard lk(mu_);
++    mesh = mesh_;
++    mesh_version = mesh_version_;
++    frame = frame_;
++  }
++  // Written by the backend, read by the app (status for the log / menu).
++  struct Status {
++    uint32_t frames_drawn = 0;
++    uint32_t frames_no_vp = 0;     // no view-projection recognised this frame
++    uint32_t frames_no_target = 0; // no main-pass depth copy seen
++    int depth_func = -1;           // guest compare function of the main opaque draws (6 = GEQUAL)
++    float zscale = 0, zoffset = 0; // guest viewport z mapping of the main pass
++  };
++  void SetStatus(const Status& s) {
++    std::lock_guard lk(mu_);
++    status_ = s;
++  }
++  Status GetStatus() const {
++    std::lock_guard lk(mu_);
++    return status_;
++  }
++
++ private:
++  mutable std::mutex mu_;
++  std::shared_ptr<const HostOverlayMesh> mesh_;
++  uint64_t mesh_version_ = 0;
++  HostOverlayFrame frame_;
++  Status status_;
++};
++
++}  // namespace rex::graphics
+diff --git a/src/graphics/d3d12/host_overlay_d3d12.cpp b/src/graphics/d3d12/host_overlay_d3d12.cpp
+new file mode 100644
+index 0000000..4c8cff1
+--- /dev/null
++++ b/src/graphics/d3d12/host_overlay_d3d12.cpp
+@@ -0,0 +1,445 @@
++// SR2 (Starkiller MVP, Track B step 5): draw the app's mesh (host_overlay.h) inside the game's frame,
++// into the game's own color and depth targets, right before the main pass's depth copy.
++//
++// What the game does (SR2_TRACE=1 frame, 2026-12-05 22:20, apartments, 1x1 RTV path):
++//   main pass: RB_SURFACE_INFO 0F0003C0 (pitch 960, 1X), RB_DEPTH_INFO 000101E0 (base 0x1E0, D24FS8),
++//   viewport 960x640 with ZSCALE -1, ZOFFSET 1 and zfunc 6 (GEQUAL): reversed depth through the
++//   viewport. Vertex constants c4..c7 hold the world-view-projection rows; the z row is the w row
++//   minus 0.15 (near plane 0.15 m, no far plane). Opaque draws (z write on), then a depth copy
++//   (RB_COPY_CONTROL source 4), then transparent draws (z write off), then the color resolve.
++// So the overlay is drawn just before that first depth copy: later passes see it in depth.
++//
++// The frame's view-projection is c4..c7 of a draw with an identity world: recognised because the
++// camera it implies (the point mapping to x = y = w = 0) is within 1.5 m of the app's camera and its
++// forward row matches the app's camera forward.
++
++#include <rex/graphics/d3d12/command_processor.h>
++
++#include <cmath>
++#include <cstring>
++#include <string>
++#include <vector>
++
++#include <d3dcompiler.h>
++
++#include <rex/graphics/d3d12/render_target_cache.h>
++#include <rex/graphics/host_overlay.h>
++#include <rex/graphics/registers.h>
++#include <rex/logging.h>
++#include <rex/ui/d3d12/d3d12_upload_buffer_pool.h>
++
++namespace rex::graphics::d3d12 {
++
++namespace {
++
++struct SurfaceKey {
++  uint32_t si = 0, di = 0;
++  bool operator==(const SurfaceKey& o) const { return si == o.si && di == o.di; }
++};
++
++struct OverlayState {
++  // Per frame.
++  SurfaceKey counted[16];
++  uint32_t counts[16] = {};
++  uint32_t ncounted = 0;
++  bool drawn = false;
++  bool vp_found = false;
++  float vp[4][4] = {};
++  uint32_t main_draws = 0;  // draws on the main surface so far this frame
++  uint64_t main_submission = 0;  // submission of the last main-surface draw (render targets bound)
++  // From the last draw on the main surface.
++  float vport[6] = {};  // xscale xoffset yscale yoffset zscale zoffset
++  int zfunc = -1;
++  // Across frames.
++  SurfaceKey main;
++  bool have_main = false;
++  HostOverlay::Status status;
++  uint32_t frame = 0;
++  int last_reason = -2;
++  // D3D12 objects.
++  bool init_tried = false, init_ok = false;
++  Microsoft::WRL::ComPtr<ID3D12RootSignature> root;
++  Microsoft::WRL::ComPtr<ID3DBlob> vs, ps;
++  struct Pso {
++    DXGI_FORMAT rtv[4];
++    uint32_t nrtv;
++    DXGI_FORMAT dsv;
++    int zfunc;
++    Microsoft::WRL::ComPtr<ID3D12PipelineState> pso;
++  };
++  std::vector<Pso> psos;
++  // Mesh, expanded to 10 floats per vertex (pos, normal, rgba).
++  uint64_t mesh_version = ~0ull;
++  std::vector<float> verts;
++};
++OverlayState g;
++
++const char kShader[] = R"(
++cbuffer C : register(b0) { float4 M[4]; float4 N[3]; float4 L; };
++struct VI { float3 p : POSITION; float3 n : NORMAL; float4 c : COLOR; };
++struct VO { float4 pos : SV_Position; float4 col : COLOR; };
++VO vs_main(VI i) {
++  VO o;
++  float4 p = float4(i.p, 1.0);
++  o.pos = float4(dot(M[0], p), dot(M[1], p), dot(M[2], p), dot(M[3], p));
++  float3 wn = normalize(i.n.x * N[0].xyz + i.n.y * N[1].xyz + i.n.z * N[2].xyz);
++  float d = saturate(dot(wn, -L.xyz));
++  o.col = float4(i.c.rgb * (L.w + (1.0 - L.w) * d), i.c.a);
++  return o;
++}
++float4 ps_main(VO i) : SV_Target { return i.col; }
++)";
++
++void Reason(int r, const char* text) {
++  if (r != g.last_reason) {
++    REXGPU_INFO("SR2 overlay: {}", text);
++    g.last_reason = r;
++  }
++}
++
++bool InitObjects(ID3D12Device* device) {
++  if (g.init_tried) return g.init_ok;
++  g.init_tried = true;
++  HMODULE dc = LoadLibraryW(L"d3dcompiler_47.dll");
++  auto compile = dc ? reinterpret_cast<pD3DCompile>(GetProcAddress(dc, "D3DCompile")) : nullptr;
++  if (!compile) {
++    REXGPU_ERROR("SR2 overlay: d3dcompiler_47.dll / D3DCompile not found, overlay off");
++    return false;
++  }
++  Microsoft::WRL::ComPtr<ID3DBlob> err;
++  if (FAILED(compile(kShader, sizeof(kShader) - 1, "sr2_overlay", nullptr, nullptr, "vs_main", "vs_5_0", 0, 0,
++                     &g.vs, &err)) ||
++      FAILED(compile(kShader, sizeof(kShader) - 1, "sr2_overlay", nullptr, nullptr, "ps_main", "ps_5_0", 0, 0,
++                     &g.ps, &err))) {
++    REXGPU_ERROR("SR2 overlay: shader compile failed: {}",
++                 err ? static_cast<const char*>(err->GetBufferPointer()) : "(no message)");
++    return false;
++  }
++  D3D12_ROOT_PARAMETER param = {};
++  param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
++  param.Constants.ShaderRegister = 0;
++  param.Constants.Num32BitValues = 32;
++  param.ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
++  D3D12_ROOT_SIGNATURE_DESC desc = {};
++  desc.NumParameters = 1;
++  desc.pParameters = &param;
++  desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
++  Microsoft::WRL::ComPtr<ID3DBlob> blob;
++  if (FAILED(D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &err)) ||
++      FAILED(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(),
++                                         IID_PPV_ARGS(&g.root)))) {
++    REXGPU_ERROR("SR2 overlay: root signature failed");
++    return false;
++  }
++  g.init_ok = true;
++  REXGPU_INFO("SR2 overlay: shaders and root signature ready");
++  return true;
++}
++
++ID3D12PipelineState* GetPso(ID3D12Device* device, const DXGI_FORMAT* rtv, uint32_t nrtv, DXGI_FORMAT dsv,
++                            int zfunc) {
++  for (auto& p : g.psos) {
++    if (p.nrtv == nrtv && p.dsv == dsv && p.zfunc == zfunc && std::memcmp(p.rtv, rtv, sizeof(DXGI_FORMAT) * nrtv) == 0)
++      return p.pso.Get();
++  }
++  static const D3D12_INPUT_ELEMENT_DESC kLayout[] = {
++      {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
++      {"NORMAL", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 12, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
++      {"COLOR", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 24, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
++  };
++  D3D12_GRAPHICS_PIPELINE_STATE_DESC d = {};
++  d.pRootSignature = g.root.Get();
++  d.VS = {g.vs->GetBufferPointer(), g.vs->GetBufferSize()};
++  d.PS = {g.ps->GetBufferPointer(), g.ps->GetBufferSize()};
++  d.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
++  for (uint32_t i = 0; i < 8; ++i) {
++    d.BlendState.RenderTarget[i].SrcBlend = D3D12_BLEND_ONE;
++    d.BlendState.RenderTarget[i].DestBlend = D3D12_BLEND_ZERO;
++    d.BlendState.RenderTarget[i].BlendOp = D3D12_BLEND_OP_ADD;
++    d.BlendState.RenderTarget[i].SrcBlendAlpha = D3D12_BLEND_ONE;
++    d.BlendState.RenderTarget[i].DestBlendAlpha = D3D12_BLEND_ZERO;
++    d.BlendState.RenderTarget[i].BlendOpAlpha = D3D12_BLEND_OP_ADD;
++    d.BlendState.RenderTarget[i].LogicOp = D3D12_LOGIC_OP_NOOP;
++  }
++  d.SampleMask = UINT_MAX;
++  d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
++  d.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
++  d.RasterizerState.DepthClipEnable = TRUE;
++  d.DepthStencilState.DepthEnable = TRUE;
++  d.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
++  // Guest CompareFunction 0..7 (never, less, equal, lequal, greater, notequal, gequal, always)
++  // is D3D12_COMPARISON_FUNC 1..8 in the same order.
++  d.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC(zfunc + 1);
++  d.DepthStencilState.StencilEnable = FALSE;
++  d.InputLayout = {kLayout, 3};
++  d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
++  d.NumRenderTargets = nrtv;
++  for (uint32_t i = 0; i < nrtv; ++i) d.RTVFormats[i] = rtv[i];
++  d.DSVFormat = dsv;
++  d.SampleDesc.Count = 1;
++  OverlayState::Pso p = {};
++  std::memcpy(p.rtv, rtv, sizeof(DXGI_FORMAT) * nrtv);
++  p.nrtv = nrtv;
++  p.dsv = dsv;
++  p.zfunc = zfunc;
++  if (FAILED(device->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&p.pso)))) {
++    REXGPU_ERROR("SR2 overlay: pipeline failed (rtv {} x{}, dsv {}, zfunc {})", int(rtv[0]), nrtv, int(dsv), zfunc);
++    return nullptr;
++  }
++  REXGPU_INFO("SR2 overlay: pipeline for rtv {} x{}, dsv {}, zfunc {}", int(rtv[0]), nrtv, int(dsv), zfunc);
++  g.psos.push_back(p);
++  return g.psos.back().pso.Get();
++}
++
++// Camera implied by a view-projection (rows r0..r3): the point p with r0.p = r1.p = r3.p = 0.
++bool ImpliedCamera(const float m[4][4], float out[3]) {
++  const float a[3][3] = {{m[0][0], m[0][1], m[0][2]}, {m[1][0], m[1][1], m[1][2]}, {m[3][0], m[3][1], m[3][2]}};
++  const float b[3] = {-m[0][3], -m[1][3], -m[3][3]};
++  const float det = a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1]) - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0]) +
++                    a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]);
++  if (std::fabs(det) < 1e-9f) return false;
++  for (int k = 0; k < 3; ++k) {
++    float t[3][3];
++    std::memcpy(t, a, sizeof(t));
++    for (int r = 0; r < 3; ++r) t[r][k] = b[r];
++    out[k] = (t[0][0] * (t[1][1] * t[2][2] - t[1][2] * t[2][1]) - t[0][1] * (t[1][0] * t[2][2] - t[1][2] * t[2][0]) +
++              t[0][2] * (t[1][0] * t[2][1] - t[1][1] * t[2][0])) /
++             det;
++  }
++  return true;
++}
++
++}  // namespace
++
++void D3D12CommandProcessor::Sr2OverlayObserveDraw() {
++  const RegisterFile& regs = *register_file_;
++  const SurfaceKey key{regs[XE_GPU_REG_RB_SURFACE_INFO], regs[XE_GPU_REG_RB_DEPTH_INFO]};
++  uint32_t i = 0;
++  while (i < g.ncounted && !(g.counted[i] == key)) ++i;
++  if (i == g.ncounted && g.ncounted < 16) g.counted[g.ncounted++] = key;
++  if (i < 16) ++g.counts[i];
++  if (!g.have_main || !(key == g.main)) return;
++  ++g.main_draws;
++  g.main_submission = GetCurrentSubmission();
++  const auto dc = regs.Get<reg::RB_DEPTHCONTROL>();
++  if (dc.z_enable && dc.z_write_enable) g.zfunc = int(dc.zfunc);
++  const uint32_t vr[6] = {XE_GPU_REG_PA_CL_VPORT_XSCALE, XE_GPU_REG_PA_CL_VPORT_XOFFSET,
++                          XE_GPU_REG_PA_CL_VPORT_YSCALE, XE_GPU_REG_PA_CL_VPORT_YOFFSET,
++                          XE_GPU_REG_PA_CL_VPORT_ZSCALE, XE_GPU_REG_PA_CL_VPORT_ZOFFSET};
++  for (int k = 0; k < 6; ++k) {
++    const uint32_t u = regs[vr[k]];
++    std::memcpy(&g.vport[k], &u, 4);
++  }
++  if (g.drawn) return;
++  std::shared_ptr<const HostOverlayMesh> mesh;
++  uint64_t ver;
++  HostOverlayFrame fr;
++  host_overlay().Get(mesh, ver, fr);
++  if (!fr.enabled) return;
++  float m[4][4];
++  for (int r = 0; r < 4; ++r) {
++    for (int c = 0; c < 4; ++c) {
++      const uint32_t u = regs[XE_GPU_REG_SHADER_CONSTANT_000_X + (4 + r) * 4 + c];
++      std::memcpy(&m[r][c], &u, 4);
++    }
++  }
++  // Forward row (w) must point along the camera forward, and the implied camera must be close.
++  const float wl = std::sqrt(m[3][0] * m[3][0] + m[3][1] * m[3][1] + m[3][2] * m[3][2]);
++  if (!(wl > 0.5f && wl < 2.0f)) return;
++  const float dot = (m[3][0] * fr.cam_forward[0] + m[3][1] * fr.cam_forward[1] + m[3][2] * fr.cam_forward[2]) / wl;
++  if (dot < 0.999f) return;
++  float cam[3];
++  if (!ImpliedCamera(m, cam)) return;
++  const float dx = cam[0] - fr.cam_pos[0], dy = cam[1] - fr.cam_pos[1], dz = cam[2] - fr.cam_pos[2];
++  if (dx * dx + dy * dy + dz * dz > 1.5f * 1.5f) return;
++  std::memcpy(g.vp, m, sizeof(m));
++  g.vp_found = true;
++}
++
++void D3D12CommandProcessor::Sr2OverlayBeforeCopy() {
++  const RegisterFile& regs = *register_file_;
++  if (g.drawn || !g.have_main) return;
++  if ((regs[XE_GPU_REG_RB_COPY_CONTROL] & 7) != 4) return;  // not a depth copy
++  const SurfaceKey key{regs[XE_GPU_REG_RB_SURFACE_INFO], regs[XE_GPU_REG_RB_DEPTH_INFO]};
++  if (!(key == g.main) || g.main_draws < 50) return;
++  std::shared_ptr<const HostOverlayMesh> mesh;
++  uint64_t ver;
++  HostOverlayFrame fr;
++  host_overlay().Get(mesh, ver, fr);
++  if (!fr.enabled || !mesh || mesh->vertices.size() < 18) {
++    Reason(0, "nothing to draw (off or no mesh)");
++    return;
++  }
++  g.drawn = true;  // one attempt per frame
++  if (GetCurrentSubmission() != g.main_submission) {
++    Reason(11, "not drawn: a submission ended between the main pass and its depth copy (targets unbound)");
++    return;
++  }
++  if (!g.vp_found) {
++    ++g.status.frames_no_vp;
++    Reason(1, "no view-projection recognised in this frame's draws (camera mismatch?)");
++    return;
++  }
++  if (render_target_cache_->GetPath() != RenderTargetCache::Path::kHostRenderTargets) {
++    Reason(2, "not drawn: needs the host render target path (render_target_path rtv)");
++    return;
++  }
++  uint32_t fmts[1 + xenos::kMaxColorRenderTargets] = {};
++  const uint32_t bits = render_target_cache_->GetLastUpdateBoundRenderTargets(fmts);
++  if (!(bits & 1) || !(bits & 2)) {
++    Reason(3, "not drawn: depth or color 0 not bound at the depth copy");
++    return;
++  }
++  if (regs.Get<reg::RB_SURFACE_INFO>().msaa_samples != xenos::MsaaSamples::k1X) {
++    Reason(4, "not drawn: main pass is multisampled (only 1X handled)");
++    return;
++  }
++  if (g.zfunc < 0) {
++    Reason(5, "not drawn: no depth-writing draw seen on the main pass");
++    return;
++  }
++  ID3D12Device* device = GetD3D12Provider().GetDevice();
++  if (!InitObjects(device)) {
++    Reason(6, "not drawn: D3D12 objects failed (see above)");
++    return;
++  }
++  DXGI_FORMAT rtv[4];
++  uint32_t nrtv = 0;
++  for (uint32_t i = 0; i < 4; ++i) {
++    if (bits & (2u << i)) nrtv = i + 1;
++  }
++  for (uint32_t i = 0; i < nrtv; ++i) {
++    rtv[i] = (bits & (2u << i)) ? render_target_cache_->GetColorDrawDXGIFormat(xenos::ColorRenderTargetFormat(fmts[1 + i]))
++                                : DXGI_FORMAT_UNKNOWN;
++  }
++  const DXGI_FORMAT dsv = D3D12RenderTargetCache::GetDepthDSVDXGIFormat(xenos::DepthRenderTargetFormat(fmts[0]));
++  ID3D12PipelineState* pso = GetPso(device, rtv, nrtv, dsv, g.zfunc);
++  if (!pso) {
++    Reason(7, "not drawn: pipeline failed (see above)");
++    return;
++  }
++
++  // Vertices: expand per-triangle colours.
++  if (ver != g.mesh_version) {
++    g.mesh_version = ver;
++    const size_t nv = mesh->vertices.size() / 6;
++    g.verts.resize(nv * 10);
++    for (size_t v = 0; v < nv; ++v) {
++      std::memcpy(&g.verts[v * 10], &mesh->vertices[v * 6], 6 * sizeof(float));
++      const size_t t = v / 3;
++      for (int c = 0; c < 4; ++c) {
++        g.verts[v * 10 + 6 + c] = (t * 4 + c < mesh->triangle_colors.size()) ? mesh->triangle_colors[t * 4 + c] : 1.0f;
++      }
++    }
++  }
++  const uint32_t nverts = uint32_t(g.verts.size() / 10);
++  D3D12_VERTEX_BUFFER_VIEW vbv = {};
++  vbv.StrideInBytes = 10 * sizeof(float);
++  vbv.SizeInBytes = UINT(g.verts.size() * sizeof(float));
++  uint8_t* dst = GetConstantBufferPool().Request(GetCurrentSubmission(), vbv.SizeInBytes, 16, nullptr, nullptr,
++                                                 &vbv.BufferLocation);
++  if (!dst) {
++    Reason(8, "not drawn: no upload memory");
++    return;
++  }
++  std::memcpy(dst, g.verts.data(), vbv.SizeInBytes);
++
++  // Model -> clip: M[i][k] = sum_j vp[i][j] * world[k][j] (rows of world: right, up, forward, translation).
++  float mm[4][4];
++  for (int i = 0; i < 4; ++i) {
++    for (int k = 0; k < 4; ++k) {
++      float s = 0;
++      for (int j = 0; j < 3; ++j) s += g.vp[i][j] * fr.world[k][j];
++      s += (k == 3) ? g.vp[i][3] : 0.0f;
++      mm[i][k] = s;
++    }
++  }
++  // The guest viewport's z mapping (reversed through ZSCALE -1 ZOFFSET 1) and axis signs, folded
++  // into the rows so the host viewport is a plain one.
++  const float xs = g.vport[0], xo = g.vport[1], ys = g.vport[2], yo = g.vport[3], zs = g.vport[4], zo = g.vport[5];
++  float cb[32] = {};
++  for (int k = 0; k < 4; ++k) {
++    cb[0 + k] = mm[0][k] * (xs < 0 ? -1.0f : 1.0f);
++    cb[4 + k] = mm[1][k] * (ys < 0 ? 1.0f : -1.0f);
++    cb[8 + k] = zs * mm[2][k] + zo * mm[3][k];
++    cb[12 + k] = mm[3][k];
++  }
++  for (int r = 0; r < 3; ++r) {
++    for (int c = 0; c < 3; ++c) cb[16 + r * 4 + c] = fr.world[r][c];
++  }
++  cb[28] = fr.light_dir[0];
++  cb[29] = fr.light_dir[1];
++  cb[30] = fr.light_dir[2];
++  cb[31] = fr.ambient;
++
++  const float sx = float(render_target_cache_->draw_resolution_scale_x());
++  const float sy = float(render_target_cache_->draw_resolution_scale_y());
++  D3D12_VIEWPORT vp;
++  vp.TopLeftX = (xo - std::fabs(xs)) * sx;
++  vp.TopLeftY = (yo - std::fabs(ys)) * sy;
++  vp.Width = 2.0f * std::fabs(xs) * sx;
++  vp.Height = 2.0f * std::fabs(ys) * sy;
++  vp.MinDepth = 0.0f;
++  vp.MaxDepth = 1.0f;
++  D3D12_RECT sc;
++  sc.left = LONG(vp.TopLeftX);
++  sc.top = LONG(vp.TopLeftY);
++  sc.right = LONG(vp.TopLeftX + vp.Width);
++  sc.bottom = LONG(vp.TopLeftY + vp.Height);
++
++  SubmitBarriers();
++  SetExternalGraphicsRootSignature(g.root.Get());
++  SetExternalPipeline(pso);
++  SetViewport(vp);
++  SetScissorRect(sc);
++  SetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++  deferred_command_list_.D3DSetGraphicsRoot32BitConstants(0, 32, cb, 0);
++  deferred_command_list_.D3DIASetVertexBuffers(0, 1, &vbv);
++  deferred_command_list_.D3DDrawInstanced(nverts, 1, 0, 0);
++  ++g.status.frames_drawn;
++  g.status.depth_func = g.zfunc;
++  g.status.zscale = zs;
++  g.status.zoffset = zo;
++  Reason(9, "drawing into the main pass before its depth copy");
++  if (g.status.frames_drawn == 1) {
++    REXGPU_INFO("SR2 overlay: first draw, {} vertices, zfunc {}, viewport {}x{} at ({}, {}) z {} {}, scale {}x{}",
++                nverts, g.zfunc, vp.Width, vp.Height, vp.TopLeftX, vp.TopLeftY, zs, zo, sx, sy);
++  }
++}
++
++void D3D12CommandProcessor::Sr2OverlayEndFrame() {
++  // The main pass is the surface with the most draws.
++  uint32_t best = 0;
++  for (uint32_t i = 1; i < g.ncounted; ++i) {
++    if (g.counts[i] > g.counts[best]) best = i;
++  }
++  if (g.ncounted) {
++    const bool changed = !g.have_main || !(g.main == g.counted[best]);
++    g.main = g.counted[best];
++    g.have_main = true;
++    if (changed) {
++      REXGPU_INFO("SR2 overlay: main pass is surface {:08X} depth {:08X} ({} draws)", g.main.si, g.main.di,
++                  g.counts[best]);
++    }
++  }
++  std::shared_ptr<const HostOverlayMesh> mesh;
++  uint64_t ver;
++  HostOverlayFrame fr;
++  host_overlay().Get(mesh, ver, fr);
++  if (fr.enabled && mesh && !g.drawn && g.have_main) {
++    ++g.status.frames_no_target;
++    Reason(10, "no depth copy on the main pass this frame (overlay not drawn)");
++  }
++  if (++g.frame % 600 == 0 && fr.enabled) {
++    REXGPU_INFO("SR2 overlay: {} frames drawn, {} without a view-projection, {} without the depth copy",
++                g.status.frames_drawn, g.status.frames_no_vp, g.status.frames_no_target);
++  }
++  host_overlay().SetStatus(g.status);
++  g.ncounted = 0;
++  std::memset(g.counts, 0, sizeof(g.counts));
++  g.drawn = false;
++  g.vp_found = false;
++  g.main_draws = 0;
++}
++
++}  // namespace rex::graphics::d3d12

@@ -18,12 +18,15 @@ $Exe  = Join-Path $Bld 'sr2.exe'
 $Out  = Join-Path $Root 'logs\rtv'
 New-Item -ItemType Directory -Force $Out | Out-Null
 $Llvm = 'C:\Program Files\LLVM\bin'; if (Test-Path $Llvm) { $env:PATH = "$Llvm;$env:PATH" }
+. (Join-Path $Root 'SR2-BuildGuard.ps1')
+if (-not (Test-SR2Toolchain $Root)) { exit 1 }
 Get-Process sr2 -ErrorAction SilentlyContinue | Stop-Process -Force
 Write-Host 'Building...' -ForegroundColor Cyan
 $ErrorActionPreference = 'Continue'
 & cmake --build $Bld 2>&1 | ForEach-Object { "$_" } | Out-File (Join-Path $Root 'logs\build.log') -Encoding utf8
 if ($LASTEXITCODE -ne 0) { Write-Host 'Build failed:' -ForegroundColor Red; Get-Content (Join-Path $Root 'logs\build.log') | Where-Object { $_ -match 'error|FAILED' } | Select-Object -First 25; exit 1 }
 $ErrorActionPreference = 'Stop'
+if (-not (Test-SR2Toolchain $Root)) { exit 1 }   # a reconfigure during the build can switch it
 if (-not (Test-Path $Exe)) { Write-Host 'No sr2.exe. Run Run-SR2.ps1 first.' -ForegroundColor Red; exit 1 }
 
 $tests = @(

@@ -14,6 +14,10 @@ include(generated/rexglue.cmake)
 set(SR2_SOURCES
     src/main.cpp
     src/sr2_hooks.cpp
+    src/sr2_lua.cpp
+    src/sr2_powers.cpp
+    src/sr2_dash.cpp
+    src/sr2_statue.cpp
 )
 
 if(WIN32)
@@ -26,7 +30,7 @@ endif()
 rexglue_setup_target(sr2 GPU_PLUGINS xenos)
 
 # src/sr2_hooks.cpp replaces weak recompiled functions with its own definitions. sp00nznet/saintsrow
-# and Saints Reborn link the same way.
+# links the same way.
 if(WIN32)
     target_link_options(sr2 PRIVATE "LINKER:/force:multiple")
 endif()

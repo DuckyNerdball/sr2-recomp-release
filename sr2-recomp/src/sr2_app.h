@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -38,6 +39,9 @@
 #endif
 
 #include "sr2_dev.h"
+#include "sr2_dash.h"
+#include "sr2_powers.h"
+#include "sr2_statue.h"
 
 // Small always-on frame rate readout at the top centre of the window. SR2_FPS=0 in the
 // environment turns it off.
@@ -98,6 +102,176 @@ class Sr2FpsDialog : public rex::ui::ImGuiDialog {
   double fps_ = 0.0;
   double log_sum_ = 0.0;
   int log_n_ = 0;
+};
+
+// Controls hint for the Force powers, bottom left, only on foot with a chord available.
+// SR2_CONTROLS_HINT=0 starts it hidden; the Powers tab of the dev menu toggles it.
+class Sr2ControlsDialog : public rex::ui::ImGuiDialog {
+ public:
+  explicit Sr2ControlsDialog(rex::ui::ImGuiDrawer* drawer) : rex::ui::ImGuiDialog(drawer) {
+    if (const char* v = std::getenv("SR2_CONTROLS_HINT"); v && v[0] == '0') {
+      sr2powers::show_controls.store(false);
+      REXLOG_INFO("Controls hint: hidden at start (SR2_CONTROLS_HINT=0)");
+    }
+  }
+
+ protected:
+  void OnDraw(ImGuiIO& io) override {
+    using namespace sr2powers;
+    if (!show_controls.load() || !on_foot.load() || !chord_enabled.load()) return;
+    const bool push = enabled.load(), dash = sr2dash::enabled.load();
+    if (!push && !dash) return;
+    ImGui::SetNextWindowPos(ImVec2(16.0f, io.DisplaySize.y * 0.40f), ImGuiCond_Always);
+    ImGui::SetNextWindowBgAlpha(0.30f);
+    const ImGuiWindowFlags flags =
+        ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav |
+        ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
+        ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove;
+    if (ImGui::Begin("##sr2controls", nullptr, flags)) {
+      ImGui::TextColored(ImVec4(0.55f, 0.8f, 1.0f, 1.0f), "Force  (hold LB)");
+      if (push) ImGui::TextUnformatted("  LB + X   Push");
+      if (dash) ImGui::TextUnformatted("  LB + A   Dash");
+      ImGui::TextDisabled("  F2 / L3+R3: Powers tab");
+    }
+    ImGui::End();
+  }
+};
+
+// Statue v0 (docs/STARKILLER_MVP.md Track B step 4): a 1.8 m box at the player's feet and facing,
+// projected with the game camera captured on the game thread (sr2_statue.cpp) and drawn on top of
+// the finished frame, no depth. Front face red, an arrow on the ground along the player's forward.
+class Sr2StatueDialog : public rex::ui::ImGuiDialog {
+ public:
+  Sr2StatueDialog(rex::ui::ImGuiDrawer* drawer, std::function<rex::graphics::CommandProcessor*()> cp)
+      : rex::ui::ImGuiDialog(drawer), cp_(std::move(cp)) {
+    if (const char* v = std::getenv("SR2_STATUE_MODE"); v && *v) sr2statue::draw_mode.store(std::atoi(v) % 3);
+  }
+
+ protected:
+  // v1: the placeholder box (1.8 m, front face red, a yellow arrow on the ground along forward),
+  // drawn by the GPU backend inside the game's frame (host_overlay.h in the SDK).
+  static std::shared_ptr<const rex::graphics::HostOverlayMesh> BoxMesh() {
+    auto m = std::make_shared<rex::graphics::HostOverlayMesh>();
+    constexpr float hx = 0.30f, hz = 0.18f, h = 1.8f;
+    auto quad = [&](const float* a, const float* b, const float* c, const float* d, const float* n, const float* col) {
+      const float* v[6] = {a, b, c, a, c, d};
+      for (const float* p : v) {
+        m->vertices.insert(m->vertices.end(), {p[0], p[1], p[2], n[0], n[1], n[2]});
+      }
+      for (int t = 0; t < 2; ++t) m->triangle_colors.insert(m->triangle_colors.end(), col, col + 4);
+    };
+    const float p[8][3] = {{-hx, 0, -hz}, {hx, 0, -hz}, {hx, 0, hz}, {-hx, 0, hz},
+                           {-hx, h, -hz}, {hx, h, -hz}, {hx, h, hz}, {-hx, h, hz}};
+    const float red[4] = {0.9f, 0.12f, 0.1f, 1}, blue[4] = {0.25f, 0.6f, 0.95f, 1}, top[4] = {0.9f, 0.9f, 0.9f, 1},
+                yellow[4] = {1.0f, 0.85f, 0.0f, 1};
+    const float nf[3] = {0, 0, 1}, nb[3] = {0, 0, -1}, nl[3] = {-1, 0, 0}, nr[3] = {1, 0, 0}, nu[3] = {0, 1, 0},
+                nd[3] = {0, -1, 0};
+    quad(p[3], p[2], p[6], p[7], nf, red);
+    quad(p[1], p[0], p[4], p[5], nb, blue);
+    quad(p[0], p[3], p[7], p[4], nl, blue);
+    quad(p[2], p[1], p[5], p[6], nr, blue);
+    quad(p[4], p[7], p[6], p[5], nu, top);
+    quad(p[0], p[1], p[2], p[3], nd, blue);
+    // Arrow on the ground in front: a thin flat triangle from the box to 1 m ahead.
+    const float a0[3] = {-0.12f, 0.03f, hz}, a1[3] = {0.12f, 0.03f, hz}, a2[3] = {0.0f, 0.03f, 1.0f};
+    for (const float* q : {a0, a1, a2}) m->vertices.insert(m->vertices.end(), {q[0], q[1], q[2], 0, 1, 0});
+    m->triangle_colors.insert(m->triangle_colors.end(), yellow, yellow + 4);
+    return m;
+  }
+
+  void PushFrame(const sr2statue::Snapshot& s) {
+    rex::graphics::CommandProcessor* cp = cp_ ? cp_() : nullptr;
+    if (!cp) return;
+    auto& ov = cp->host_overlay();
+    if (!mesh_sent_) {
+      ov.SetMesh(BoxMesh());
+      mesh_sent_ = true;
+    }
+    rex::graphics::HostOverlayFrame f;
+    const int mode = sr2statue::draw_mode.load();
+    f.enabled = s.valid && sr2statue::enabled.load() && (mode == 0 || mode == 2);
+    const float off[3] = {sr2statue::offset_x.load(), sr2statue::offset_y.load(), sr2statue::offset_z.load()};
+    for (int r = 0; r < 3; ++r) {
+      for (int c = 0; c < 3; ++c) f.world[r][c] = s.rows[r][c];
+      f.world[3][r] = s.pos[r] + off[0] * s.rows[0][r] + off[1] * s.rows[1][r] + off[2] * s.rows[2][r];
+      f.cam_pos[r] = s.cam_pos[r];
+      f.cam_forward[r] = s.cam_rows[2][r];
+    }
+    f.world[3][3] = 1.0f;
+    const float l[3] = {0.3f, -1.0f, 0.2f};
+    const float ll = std::sqrt(l[0] * l[0] + l[1] * l[1] + l[2] * l[2]);
+    for (int r = 0; r < 3; ++r) f.light_dir[r] = l[r] / ll;
+    f.frame = s.frame;
+    ov.SetFrame(f);
+  }
+
+  void OnDraw(ImGuiIO& io) override {
+    const sr2statue::Snapshot s = sr2statue::Latest();
+    PushFrame(s);
+    if (sr2statue::draw_mode.load() == 0) return;
+    if (!s.valid || !sr2statue::enabled.load()) return;
+    const float W = io.DisplaySize.x, H = io.DisplaySize.y;
+    if (W < 16.0f || H < 16.0f) return;
+    const float half = s.fov_deg * 0.5f * 3.14159265f / 180.0f;
+    float tx, ty;
+    const int mode = sr2statue::fov_mode.load();
+    if (mode == 0) {
+      ty = std::tan(half);
+    } else if (mode == 1) {
+      ty = std::tan(half) * H / W;
+    } else {
+      ty = std::tan(half) * 0.75f;
+    }
+    tx = ty * W / H;
+    // Local box corner (x right, y up, z forward) -> world -> screen; false if behind the camera.
+    auto project = [&](float lx, float ly, float lz, ImVec2& out, float& depth) {
+      float w[3];
+      for (int i = 0; i < 3; ++i) w[i] = s.pos[i] + lx * s.rows[0][i] + ly * s.rows[1][i] + lz * s.rows[2][i];
+      float d[3] = {w[0] - s.cam_pos[0], w[1] - s.cam_pos[1], w[2] - s.cam_pos[2]};
+      const float x = d[0] * s.cam_rows[0][0] + d[1] * s.cam_rows[0][1] + d[2] * s.cam_rows[0][2];
+      const float y = d[0] * s.cam_rows[1][0] + d[1] * s.cam_rows[1][1] + d[2] * s.cam_rows[1][2];
+      const float z = d[0] * s.cam_rows[2][0] + d[1] * s.cam_rows[2][1] + d[2] * s.cam_rows[2][2];
+      depth = z;
+      if (z < 0.1f) return false;
+      out = ImVec2(W * 0.5f * (1.0f + x / (z * tx)), H * 0.5f * (1.0f - y / (z * ty)));
+      return true;
+    };
+    constexpr float hx = 0.30f, hz = 0.18f, h = 1.8f;
+    const float cx[8] = {-hx, hx, hx, -hx, -hx, hx, hx, -hx};
+    const float cy[8] = {0, 0, 0, 0, h, h, h, h};
+    const float cz[8] = {-hz, -hz, hz, hz, -hz, -hz, hz, hz};
+    ImVec2 p[8];
+    float z[8];
+    for (int i = 0; i < 8; ++i) {
+      if (!project(cx[i], cy[i], cz[i], p[i], z[i])) return;
+    }
+    struct Face { int v[4]; ImU32 fill; float depth; };
+    Face faces[6] = {
+        {{3, 2, 6, 7}, IM_COL32(230, 40, 40, 170), 0},   // front (+z)
+        {{0, 1, 5, 4}, IM_COL32(40, 160, 230, 110), 0},  // back
+        {{0, 3, 7, 4}, IM_COL32(40, 160, 230, 110), 0},  // left
+        {{1, 2, 6, 5}, IM_COL32(40, 160, 230, 110), 0},  // right
+        {{4, 5, 6, 7}, IM_COL32(40, 160, 230, 110), 0},  // top
+        {{0, 1, 2, 3}, IM_COL32(40, 160, 230, 110), 0},  // bottom
+    };
+    for (Face& f : faces) f.depth = (z[f.v[0]] + z[f.v[1]] + z[f.v[2]] + z[f.v[3]]) * 0.25f;
+    std::sort(std::begin(faces), std::end(faces), [](const Face& a, const Face& b) { return a.depth > b.depth; });
+    ImDrawList* dl = ImGui::GetBackgroundDrawList();
+    for (const Face& f : faces) {
+      dl->AddQuadFilled(p[f.v[0]], p[f.v[1]], p[f.v[2]], p[f.v[3]], f.fill);
+      dl->AddQuad(p[f.v[0]], p[f.v[1]], p[f.v[2]], p[f.v[3]], IM_COL32(255, 255, 255, 220), 1.5f);
+    }
+    ImVec2 a0, a1, al, ar;
+    float dz;
+    if (project(0, 0.02f, 0, a0, dz) && project(0, 0.02f, 1.0f, a1, dz) && project(-0.15f, 0.02f, 0.8f, al, dz) &&
+        project(0.15f, 0.02f, 0.8f, ar, dz)) {
+      dl->AddLine(a0, a1, IM_COL32(255, 230, 0, 255), 3.0f);
+      dl->AddTriangleFilled(a1, al, ar, IM_COL32(255, 230, 0, 255));
+    }
+  }
+ private:
+  std::function<rex::graphics::CommandProcessor*()> cp_;
+  bool mesh_sent_ = false;
 };
 
 // Dev / cheat menu: F2, or click both sticks (L3 + R3). Lists the game's own cheats (every
@@ -375,7 +549,7 @@ class Sr2DevMenuDialog : public rex::ui::ImGuiDialog {
       unlocks_.push_back(name);
     }
   }
-  static constexpr int kTabs = 5;
+  static constexpr int kTabs = 6;
   static constexpr int kUnlockHead = 2;  // "unlock all" rows above the list
   // World tab rows: each press of A steps to the next preset.
   static float NextPreset(float now, const float* v, int n) {
@@ -417,6 +591,40 @@ class Sr2DevMenuDialog : public rex::ui::ImGuiDialog {
       sr2dev::shadow_dist.store(-1.0f);
     }
     sr2dev::world_dirty.store(true);
+  }
+  // Powers tab (sr2_powers.h). Only posts settings and requests; the game thread does the rest.
+  static constexpr int kPowerRows = 15;
+  void PowersUse(int row) {
+    using namespace sr2powers;
+    static const float kStrength[] = {12.0f, 18.0f, 22.0f, 30.0f, 40.0f};
+    static const float kLift[] = {0.0f, 3.0f, 5.0f, 8.0f, 12.0f};
+    static const float kRange[] = {15.0f, 25.0f, 35.0f, 50.0f};
+    static const float kCone[] = {20.0f, 35.0f, 50.0f, 70.0f, 180.0f};
+    if (row == 0) push_request.store(true);
+    if (row == 1) enabled.store(!enabled.load());
+    if (row == 2) chord_enabled.store(!chord_enabled.load());
+    if (row == 3) push_strength.store(NextPreset(push_strength.load(), kStrength, 5));
+    if (row == 4) push_lift.store(NextPreset(push_lift.load(), kLift, 5));
+    if (row == 5) push_range.store(NextPreset(push_range.load(), kRange, 4));
+    if (row == 6) push_cone.store(NextPreset(push_cone.load(), kCone, 5));
+    if (row == 7) push_own_vehicle.store(!push_own_vehicle.load());
+    if (row == 8) push_wake.store(!push_wake.load());
+    static const float kDashDist[] = {4.0f, 6.0f, 8.0f, 10.0f, 14.0f};
+    if (row == 9) sr2dash::enabled.store(!sr2dash::enabled.load());
+    if (row == 10) sr2dash::distance.store(NextPreset(sr2dash::distance.load(), kDashDist, 5));
+    if (row == 11) show_controls.store(!show_controls.load());
+    // SR2's own anim_actions names; "" = none.
+    static const char* const kPushAnims[] = {"melee grab throw forward", "kick", ""};
+    static const char* const kDashAnims[] = {"", "dive"};
+    auto next = [](Anim a, const char* const* v, int n) {
+      const std::string now = AnimName(a);
+      int i = 0;
+      while (i < n && now != v[i]) ++i;
+      SetAnimName(a, v[(i + 1) % n]);
+    };
+    if (row == 12) next(Anim::Push, kPushAnims, 3);
+    if (row == 13) next(Anim::Dash, kDashAnims, 2);
+    if (row == 14) sr2statue::enabled.store(!sr2statue::enabled.load());
   }
   int TabStep(uint32_t before) const {
     const uint32_t hit = open_ ? (pad_now_ & ~before) : 0;
@@ -484,7 +692,7 @@ class Sr2DevMenuDialog : public rex::ui::ImGuiDialog {
     if (weapons_.empty()) RefreshWeapons(base);
     if (unlocks_.empty()) RefreshUnlocks(base);
 
-    // Five lists. D-pad left/right, X, or the Left/Right keys switch.
+    // Six lists. D-pad left/right, X, or the Left/Right keys switch.
     {
       int step = TabStep(pad_before_);
       if (Pressed(0x25 /*VK_LEFT*/, key_left_)) step = -1;
@@ -498,7 +706,8 @@ class Sr2DevMenuDialog : public rex::ui::ImGuiDialog {
                 : tab_ == 1 ? int(vehicles_.size())
                 : tab_ == 2 ? int(weapons_.size())
                 : tab_ == 3 ? (unlocks_.empty() ? 0 : int(unlocks_.size()) + kUnlockHead)
-                : 10;
+                : tab_ == 4 ? 10
+                : kPowerRows;
     if (Pressed(0x28 /*VK_DOWN*/, key_down_) || pad_down) ++sel_;
     if (Pressed(0x26 /*VK_UP*/, key_up_) || pad_up) --sel_;
     if (Pressed(0x22 /*VK_NEXT*/, key_pgdn_) || pad_pgdn) sel_ += 10;
@@ -526,7 +735,7 @@ class Sr2DevMenuDialog : public rex::ui::ImGuiDialog {
         sr2dev::spawn_in_front.store(!front);
       }
       ImGui::Separator();
-      static const char* const kTabNames[kTabs] = {"Cheats", "Vehicles", "Weapons", "Unlocks", "World"};
+      static const char* const kTabNames[kTabs] = {"Cheats", "Vehicles", "Weapons", "Unlocks", "World", "Powers"};
       for (int t = 0; t < kTabs; ++t) {
         char tl[32];
         std::snprintf(tl, sizeof(tl), t == tab_ ? "[%s]" : " %s ", kTabNames[t]);
@@ -634,6 +843,39 @@ class Sr2DevMenuDialog : public rex::ui::ImGuiDialog {
         ImGui::Separator();
         ImGui::TextWrapped("A steps to the next value. More distance means more draws per frame; "
                            "watch the FPS counter and step back if it drops.");
+      } else if (tab_ == 5) {
+        using namespace sr2powers;
+        for (int i = 0; i < n; ++i) {
+          char label[160];
+          if (i == 0) std::snprintf(label, sizeof(label), ">>> Force Push now##p0");
+          if (i == 1) std::snprintf(label, sizeof(label), "Powers:  %s##p1", enabled.load() ? "ON" : "off");
+          if (i == 2) std::snprintf(label, sizeof(label), "Pad: hold LB + tap X (on foot):  %s##p2", chord_enabled.load() ? "ON" : "off");
+          if (i == 3) std::snprintf(label, sizeof(label), "Push strength:  %.0f m/s##p3", push_strength.load());
+          if (i == 4) std::snprintf(label, sizeof(label), "Lift:  %.0f m/s up##p4", push_lift.load());
+          if (i == 5) std::snprintf(label, sizeof(label), "Range:  %.0f m##p5", push_range.load());
+          if (i == 6) std::snprintf(label, sizeof(label), "Cone:  %.0f degrees each side##p6", push_cone.load());
+          if (i == 7) std::snprintf(label, sizeof(label), "Push the car I am in:  %s##p7", push_own_vehicle.load() ? "yes" : "no");
+          if (i == 8) std::snprintf(label, sizeof(label), "Wake parked cars first:  %s##p8", push_wake.load() ? "yes" : "no (they will not move)");
+          if (i == 9) std::snprintf(label, sizeof(label), "Force Dash (LB + A on foot):  %s##p9", sr2dash::enabled.load() ? "ON" : "off");
+          if (i == 10) std::snprintf(label, sizeof(label), "Dash distance:  %.0f m##p10", sr2dash::distance.load());
+          if (i == 11) std::snprintf(label, sizeof(label), "Controls hint on screen:  %s##p11", show_controls.load() ? "shown" : "hidden");
+          if (i == 14) std::snprintf(label, sizeof(label), "Statue test box on the player:  %s##p14", sr2statue::enabled.load() ? "shown" : "hidden");
+          if (i == 12 || i == 13) {
+            const std::string a = AnimName(i == 12 ? Anim::Push : Anim::Dash);
+            std::snprintf(label, sizeof(label), "%s animation:  %s%s##p%d", i == 12 ? "Push" : "Dash",
+                          a.empty() ? "none" : a.c_str(), a == "dive" ? " (ends lying down)" : "", i);
+          }
+          const bool clicked = ImGui::Selectable(label, i == sel_);
+          if (clicked) sel_ = i;
+          if (clicked || (enter && i == sel_)) PowersUse(i);
+        }
+        ImGui::Separator();
+        ImGui::TextUnformatted("Controls (on foot): hold LB, then");
+        ImGui::TextUnformatted("   X  Force Push      A  Force Dash");
+        ImGui::TextWrapped("Force Push throws every vehicle in the cone in front of you. Force Dash "
+                           "moves you 6 m forward and stops at walls. With the "
+                           "chord on, LB reaches the game when you let go of it, so quick throw "
+                           "happens on release.");
       } else {
         for (int i = 0; i < n; ++i) {
           char label[160];
@@ -665,7 +907,7 @@ class Sr2DevMenuDialog : public rex::ui::ImGuiDialog {
   std::vector<int> vehicle_codes_;
   bool vehicles_dumped_ = false;
   int tab_ = 0, sel_other_ = 0;
-  int tab_sel_[5] = {0, 0, 0, 0, 0};
+  int tab_sel_[6] = {0, 0, 0, 0, 0, 0};
   std::vector<std::string> weapons_, unlocks_;
   std::vector<int> weapon_ids_;
   uint32_t pad_before_ = 0, pad_now_ = 0;
@@ -701,8 +943,7 @@ class Sr2App : public rex::ReXApp {
     }
   }
   // void OnLoadXexImage(std::string& xex_image) override {}
-  // Single-pass rendering (the approach whompay/SaintsReborn, Apache-2.0, uses for Saints
-  // Row 1; the addresses below are this game's and were found in its own image).
+  // Single-pass rendering (the addresses below were found in this game's own image).
   //
   // The game has three tables of 9 render configs, 156 bytes each: +0 MSAA (0/1/2 =
   // 1x/2x/4x), +12 tile count, +20 tile rects (x1,y1,x2,y2). In game it picks the 960x640
@@ -770,6 +1011,13 @@ class Sr2App : public rex::ReXApp {
       const std::string v = rex::cvar::GetFlagByName("swap_post_effect");
       return v == "fxaa" ? 1 : v == "fxaa_extreme" ? 2 : 0;
     });
+    statue_dialog_ = std::make_unique<Sr2StatueDialog>(drawer, [this]() -> rex::graphics::CommandProcessor* {
+      auto* rt = runtime();
+      if (!rt) return nullptr;
+      auto* gs = static_cast<rex::graphics::GraphicsSystem*>(rt->graphics_system());
+      return gs ? gs->command_processor() : nullptr;
+    });
+    controls_dialog_ = std::make_unique<Sr2ControlsDialog>(drawer);
     if (const char* v = std::getenv("SR2_FPS"); v && v[0] == '0') return;
     fps_dialog_ = std::make_unique<Sr2FpsDialog>(drawer, [this]() -> uint32_t {
       auto* rt = runtime();
@@ -790,11 +1038,15 @@ class Sr2App : public rex::ReXApp {
   // CreateAchievementNotificationDialog() override;
   void OnShutdown() override {
     fps_dialog_.reset();
+    controls_dialog_.reset();
+    statue_dialog_.reset();
     dev_menu_.reset();
   }
   // void OnConfigurePaths(rex::PathConfig& paths) override {}
 
  private:
   std::unique_ptr<Sr2FpsDialog> fps_dialog_;
+  std::unique_ptr<Sr2ControlsDialog> controls_dialog_;
+  std::unique_ptr<Sr2StatueDialog> statue_dialog_;
   std::unique_ptr<Sr2DevMenuDialog> dev_menu_;
 };

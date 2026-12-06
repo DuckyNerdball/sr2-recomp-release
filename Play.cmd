@@ -38,7 +38,12 @@ if not exist "%ROOT%logs" mkdir "%ROOT%logs"
 rem One log per launch: the file used to grow without limit (15 MB in a day).
 if exist "%ROOT%logs\sr2_run.log" move /y "%ROOT%logs\sr2_run.log" "%ROOT%logs\sr2_run.prev.log" >nul
 cd /d "%BIN%"
+rem --gpu_allow_invalid_fetch_constants=true (2026-12-06, two player logs): the game samples an unset texture slot in
+rem some scenes; without the switch the SDK logged a warning for it every frame. The slot is treated as empty either way.
+rem SR2_AUDIO_DEVICE=text: play sound through the output device whose name contains that text (the log lists them).
+set "SR2_AUD="
+if not "%SR2_AUDIO_DEVICE%"=="" set SR2_AUD=--audio_device="%SR2_AUDIO_DEVICE%"
 rem SR2_WAIT=1 (set by the RecompLauncher package) keeps this script open until the game closes.
 set "SR2_W="
 if defined SR2_WAIT set "SR2_W=/wait"
-start "" %SR2_W% "%BIN%\sr2.exe" --game_data_root="%ROOT%extracted" --render_target_path_d3d12=%SR2_PATH% --draw_resolution_scale_x=%SR2_SCALE_X% --draw_resolution_scale_y=%SR2_SCALE_Y% --swap_post_effect=%SR2_AA% --anisotropic_override=5 --clear_memory_page_state=false --fullscreen=false --log_flush_interval=1 --log_file="%ROOT%logs\sr2_run.log" %*
+start "" %SR2_W% "%BIN%\sr2.exe" --game_data_root="%ROOT%extracted" --render_target_path_d3d12=%SR2_PATH% --draw_resolution_scale_x=%SR2_SCALE_X% --draw_resolution_scale_y=%SR2_SCALE_Y% --swap_post_effect=%SR2_AA% --anisotropic_override=5 %SR2_AUD% --gpu_allow_invalid_fetch_constants=true --clear_memory_page_state=false --fullscreen=false --log_flush_interval=1 --log_file="%ROOT%logs\sr2_run.log" %*

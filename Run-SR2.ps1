@@ -21,6 +21,7 @@ $Logs = Join-Path $Root 'logs'
 $Manifest = Join-Path $Proj 'sr2_manifest.toml'
 $Llvm = 'C:\Program Files\LLVM\bin'
 if (Test-Path $Llvm) { $env:PATH = "$Llvm;$env:PATH" }
+. (Join-Path $Root 'SR2-BuildGuard.ps1')
 New-Item -ItemType Directory -Force $Logs | Out-Null
 
 Get-Process sr2 -ErrorAction SilentlyContinue | Stop-Process -Force
@@ -51,6 +52,7 @@ if ($Sdk) {
 if (-not $NoBuild) {
     Write-Host 'Building...' -ForegroundColor Cyan
     $bLog = Join-Path $Logs 'build.log'
+    if (-not (Test-SR2Toolchain $Root)) { exit 1 }
     $ErrorActionPreference = 'Continue'
     & cmake --build $Bld 2>&1 | ForEach-Object { "$_" } | Out-File $bLog -Encoding utf8
     $code = $LASTEXITCODE
@@ -60,6 +62,7 @@ if (-not $NoBuild) {
         Get-Content $bLog | Where-Object { $_ -match 'error|FAILED|Unresolved' } | Select-Object -First 25
         exit 1
     }
+    if (-not (Test-SR2Toolchain $Root)) { exit 1 }   # a reconfigure during the build can switch it
 }
 if (-not (Test-Path $Exe)) { Write-Host "No sr2.exe. Run Setup-SR2Recomp.ps1 first." -ForegroundColor Red; exit 1 }
 

@@ -10,6 +10,19 @@ file_path = "../extracted/default.xex"
 out_directory_path = "generated/default"
 includes = []
 
+# Guest setjmp/longjmp, so a Lua error unwinds instead of corrupting the host stack
+# (docs/STARKILLER_PLAN.md Phase 0). Found 2026-12-05 by three methods that agree:
+#  1. Lua 5.0 shape: lua_pcall 0x829C93B0 -> luaD_pcall 0x829CC360 -> luaD_rawrunprotected
+#     0x829CB560, which links a record into L->errorJmp (+88), calls 0x82A8D140 with
+#     r3 = sp+96 and, on 0, calls the function pointer. luaD_throw (0x829CB4E8 region)
+#     stores status at errorJmp+1360, r3 = errorJmp+16, r4 = 1, bl 0x82A8CE20.
+#  2. CRT shape: 0x82A8CE20 restores f14-f31/r13-r31/v64+ from the exact offsets
+#     0x82A8D140 saves them to, and calls RtlUnwind; setjmp sits 0x320 after it.
+#  3. tfu2-recomp tools/sigmatch.py from TFU1 (setjmp 0x8281ADF0, longjmp 0x8281BF80):
+#     unique N=24 hits at 0x82A8D140 and 0x82A8CE20.
+setjmp_address = 0x82A8D140
+longjmp_address = 0x82A8CE20
+
 # Functions the scanner does not find on its own. Keep one comment per group
 # saying how each was found.
 [entrypoint.functions]

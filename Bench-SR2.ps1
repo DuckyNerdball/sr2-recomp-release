@@ -15,12 +15,15 @@ $Out  = Join-Path $Root 'logs\bench'
 New-Item -ItemType Directory -Force $Out | Out-Null
 $Pick = @($Only -split '[,; ]+' | Where-Object { $_ -ne '' } | ForEach-Object { [int]$_ })
 $Llvm = 'C:\Program Files\LLVM\bin'; if (Test-Path $Llvm) { $env:PATH = "$Llvm;$env:PATH" }
+. (Join-Path $Root 'SR2-BuildGuard.ps1')
+if (-not (Test-SR2Toolchain $Root)) { exit 1 }
 Get-Process sr2 -ErrorAction SilentlyContinue | Stop-Process -Force
 Write-Host 'Building...' -ForegroundColor Cyan
 $ErrorActionPreference = 'Continue'
 & cmake --build $Bld 2>&1 | ForEach-Object { "$_" } | Out-File (Join-Path $Root 'logs\build.log') -Encoding utf8
 if ($LASTEXITCODE -ne 0) { Write-Host 'Build failed:' -ForegroundColor Red; Get-Content (Join-Path $Root 'logs\build.log') | Where-Object { $_ -match 'error|FAILED' } | Select-Object -First 25; exit 1 }
 $ErrorActionPreference = 'Stop'
+if (-not (Test-SR2Toolchain $Root)) { exit 1 }   # a reconfigure during the build can switch it
 
 # Round 2 (2026-11-30). Round 1 found --clear_memory_page_state=false worth +60 % (41 -> 66
 # in game); it is now part of every run. Round 1 losers: d3d12_submit_on_primary_buffer_end,
