@@ -10,7 +10,7 @@ struct PPCContext;
 namespace sr2statue {
 
 // SR2_STATUE=0 starts with it off; the Powers tab toggles it.
-inline std::atomic<bool> enabled{true};
+inline std::atomic<bool> enabled{false};  // off by default; SR2_STATUE=1 starts with it on
 // Research switches (console "@cam <copy 0-2> <v|h|4>"): which of the camera object's three
 // copies to use, and whether its FOV is horizontal or vertical.
 inline std::atomic<int> cam_copy{0};

@@ -347,10 +347,10 @@ std::string ProbePlayer(uint8_t* base) {
 void Tick(PPCContext& ctx, uint8_t* base) {
   (void)ctx;
   static const bool env_once = [] {
-    if (const char* v = std::getenv("SR2_POWERS"); v && v[0] == '0') enabled.store(false);
+    if (const char* v = std::getenv("SR2_POWERS"); v && v[0]) enabled.store(v[0] == '1');
     if (const char* v = std::getenv("SR2_PUSH_WAKE"); v && v[0] == '0') push_wake.store(false);
     if (const char* v = std::getenv("SR2_PUSH_CHORD"); v && v[0] == '0') chord_enabled.store(false);
-    REXLOG_INFO("Powers: {} (SR2_POWERS=0 starts with them off), wake sleeping bodies {} (SR2_PUSH_WAKE=0 = off), "
+    REXLOG_INFO("Powers: {} (off by default; SR2_POWERS=1 or the dev menu turns them on), wake sleeping bodies {} (SR2_PUSH_WAKE=0 = off), "
                 "chord hold LB + tap X on foot {} (SR2_PUSH_CHORD=0 = off)",
                 enabled.load() ? "on" : "off", push_wake.load() ? "on" : "off", chord_enabled.load() ? "on" : "off");
     return true;

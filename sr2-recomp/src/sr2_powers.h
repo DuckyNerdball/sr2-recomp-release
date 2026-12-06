@@ -10,7 +10,7 @@ struct PPCContext;
 namespace sr2powers {
 
 // Settings, written by the dev menu / console, read on the game thread.
-inline std::atomic<bool> enabled{true};          // SR2_POWERS=0 starts with powers off
+inline std::atomic<bool> enabled{false};         // off by default; SR2_POWERS=1 starts with powers on
 inline std::atomic<bool> push_request{false};    // fire one Force Push at the next frame
 inline std::atomic<float> push_strength{22.0f};  // m/s along the push direction at the player
 inline std::atomic<float> push_lift{5.0f};       // m/s added straight up

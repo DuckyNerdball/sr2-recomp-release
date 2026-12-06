@@ -70,8 +70,8 @@ Snapshot Latest() {
 void Tick(PPCContext& ctx, uint8_t* base) {
   (void)ctx;
   static const bool env_once = [] {
-    if (const char* v = std::getenv("SR2_STATUE"); v && v[0] == '0') enabled.store(false);
-    REXLOG_INFO("Statue: {} (SR2_STATUE=0 starts with it off), v0 = box overlay, no depth", enabled.load() ? "on" : "off");
+    if (const char* v = std::getenv("SR2_STATUE"); v && v[0]) enabled.store(v[0] == '1');
+    REXLOG_INFO("Statue: {} (off by default; SR2_STATUE=1 or the dev menu turns it on), v0 = box overlay, no depth", enabled.load() ? "on" : "off");
     return true;
   }();
   (void)env_once;

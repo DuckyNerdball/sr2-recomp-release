@@ -10,7 +10,7 @@ struct PPCContext;
 namespace sr2dash {
 
 // Settings, written by the dev menu / console / pad chord, read on the game thread.
-inline std::atomic<bool> enabled{true};         // SR2_DASH=0 starts with dash off
+inline std::atomic<bool> enabled{false};        // off by default; SR2_DASH=1 starts with dash on
 inline std::atomic<bool> request{false};        // start one dash at the next frame
 inline std::atomic<float> distance{6.0f};       // metres along the player's facing
 inline std::atomic<float> duration_ms{150.0f};  // how long it takes in open ground

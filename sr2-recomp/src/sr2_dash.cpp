@@ -191,8 +191,8 @@ std::string WarpTo(PPCContext& ctx, uint8_t* base, float x, float y, float z) {
 
 void Tick(PPCContext& ctx, uint8_t* base) {
   static const bool env_once = [] {
-    if (const char* v = std::getenv("SR2_DASH"); v && v[0] == '0') enabled.store(false);
-    REXLOG_INFO("Dash: {} (SR2_DASH=0 starts with it off), chord hold LB + tap A on foot", enabled.load() ? "on" : "off");
+    if (const char* v = std::getenv("SR2_DASH"); v && v[0]) enabled.store(v[0] == '1');
+    REXLOG_INFO("Dash: {} (off by default; SR2_DASH=1 or the dev menu turns it on), chord hold LB + tap A on foot", enabled.load() ? "on" : "off");
     return true;
   }();
   (void)env_once;
